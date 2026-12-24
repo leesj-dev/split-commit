@@ -1,8 +1,8 @@
 # split-commit
 
-[![Npm package version](https://badgen.net/npm/v/split-commit)](https://npmjs.com/package/split-commit)
+[![Npm package version](https://img.shields.io/npm/v/split-commit)](https://www.npmjs.com/package/split-commit)
 [![Publish npm package](https://github.com/leesj-dev/split-commit/actions/workflows/publish.yml/badge.svg)](https://github.com/leesj-dev/split-commit/actions/workflows/publish.yml)
-[![GitHub license](https://badgen.net/github/license/leesj-dev/split-commit)](https://github.com/leesj-dev/split-commit?tab=MIT-1-ov-file)
+[![GitHub license](https://img.shields.io/github/license/leesj-dev/split-commit)](https://github.com/leesj-dev/split-commit?tab=MIT-1-ov-file)
 
 `split-commit` separates a mixed JavaScript/TypeScript refactor into two commits:
 
