@@ -7,7 +7,7 @@ description: Review a Git working tree with split-commit, classify changes into 
 
 Use the current Claude Code session as the reviewer. Its selected model and effort are the review settings; do not launch a nested `claude` or `codex` process.
 
-This workflow requires Git, Node.js 20 or later, and the `split-commit` executable.
+This workflow requires Git, Node.js 22 or later, and the `split-commit` executable.
 
 Treat `$ARGUMENTS` as the user's requested operation or additional constraints.
 
