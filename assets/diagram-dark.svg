@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 266" width="880" height="266" role="img" aria-labelledby="title">
+  <title id="title">One mixed diff separates into commit A, the cache logic change, and commit B, the file move and import update</title>
+  <style>
+    text { font-size: 14px; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; }
+    .code { font-size: 13.5px; font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace; }
+  </style>
+  <path fill="#15355f" d="M8 40H364C440 40 440 164 516 164H872q8 0 8 8v84q0 8 -8 8H516C440 264 440 140 364 140H8q-8 0 -8 -8v-84q0 -8 8 -8z"/>
+  <path fill="#4a2a11" d="M8 146H364C440 146 440 40 516 40H872q8 0 8 8v56q0 8 -8 8H516C440 112 440 218 364 218H8q-8 0 -8 -8v-56q0 -8 8 -8z"/>
+  <text x="0" y="27" fill="#f0f6fc" font-weight="600">Working tree</text>
+  <text class="code" x="14" y="67" fill="#c4e0ff">src/lib/cache.ts → src/state/cache.ts</text>
+  <text class="code" x="14" y="95" fill="#c4e0ff">−</text><text class="code" x="32" y="95" fill="#c4e0ff">import { cache } from &quot;@/lib/cache&quot;;</text>
+  <text class="code" x="14" y="123" fill="#c4e0ff">+</text><text class="code" x="32" y="123" fill="#c4e0ff">import { cache } from &quot;@/state/cache&quot;;</text>
+  <text class="code" x="14" y="173" fill="#ffd3a8">−</text><text class="code" x="32" y="173" fill="#ffd3a8">cache.delete(key);</text>
+  <text class="code" x="14" y="201" fill="#ffd3a8">+</text><text class="code" x="32" y="201" fill="#ffd3a8">cache.clear();</text>
+  <circle cx="523" cy="22" r="5" fill="none" stroke="#f0883e" stroke-width="3"/>
+  <text x="538" y="27" fill="#f0f6fc"><tspan font-weight="600">Commit A</tspan><tspan dx="10" fill="#9198a1">Change cache invalidation</tspan></text>
+  <text class="code" x="530" y="67" fill="#ffd3a8">−</text><text class="code" x="548" y="67" fill="#ffd3a8">cache.delete(key);</text>
+  <text class="code" x="530" y="95" fill="#ffd3a8">+</text><text class="code" x="548" y="95" fill="#ffd3a8">cache.clear();</text>
+  <circle cx="523" cy="146" r="5" fill="none" stroke="#58a6ff" stroke-width="3"/>
+  <text x="538" y="151" fill="#f0f6fc"><tspan font-weight="600">Commit B</tspan><tspan dx="10" fill="#9198a1">Move cache.ts, update imports</tspan></text>
+  <text class="code" x="530" y="191" fill="#c4e0ff">src/lib/cache.ts → src/state/cache.ts</text>
+  <text class="code" x="530" y="219" fill="#c4e0ff">−</text><text class="code" x="548" y="219" fill="#c4e0ff">import { cache } from &quot;@/lib/cache&quot;;</text>
+  <text class="code" x="530" y="247" fill="#c4e0ff">+</text><text class="code" x="548" y="247" fill="#c4e0ff">import { cache } from &quot;@/state/cache&quot;;</text>
+</svg>

@@ -18,11 +18,14 @@ commit A  change cache invalidation logic
 commit B  move cache.ts and update its import paths
 ```
 
-![Diagram](diagram.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/diagram-dark.svg">
+  <img src="assets/diagram-light.svg" width="880" alt="A mixed diff separates into commit A, which changes cache invalidation, and commit B, which moves cache.ts and updates its imports.">
+</picture>
 
 ## Installation
 
-Requires Node.js 20+.
+Requires Node.js 22+.
 
 ```bash
 npm install -g split-commit
