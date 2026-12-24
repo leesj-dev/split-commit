@@ -121,8 +121,6 @@ function syntaxFingerprint(
     tokens.push(`${label}:${JSON.stringify(text)}`);
   };
   const visit = (node: ts.Node): void => {
-    // JSDoc is a comment, so the gap before the next token covers it.
-    if (node.kind === ts.SyntaxKind.JSDoc) return;
     const start = node.getStart(sourceFile);
     const replacement = moduleReplacements.get(start);
     if (replacement !== undefined && ts.isStringLiteral(node)) {
@@ -135,7 +133,11 @@ function syntaxFingerprint(
       return;
     }
 
-    const children = node.getChildren(sourceFile);
+    // JSDoc is a comment, so the gap before the next token covers it. It can hang
+    // off any node, even the end of the file.
+    const children = node
+      .getChildren(sourceFile)
+      .filter((child) => child.kind !== ts.SyntaxKind.JSDoc);
     if (children.length === 0) {
       // A CRLF inside a template literal means LF.
       const text = content.slice(start, node.end).replace(/\r\n/g, "\n");
