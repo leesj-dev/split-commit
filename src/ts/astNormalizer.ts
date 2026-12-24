@@ -31,8 +31,9 @@ function withSource<T>(
   content: string,
   use: (sourceFile: ts.SourceFile) => T,
 ): T {
-  // The compiler drops a leading BOM, which would shift every reported offset.
-  const text = content.replace(/^\uFEFF/, " ");
+  // The compiler drops a leading BOM, which would shift every reported offset,
+  // and rejects the lone surrogates that stand for non-UTF-8 bytes.
+  const text = content.replace(/^\uFEFF/, " ").replace(/\p{Surrogate}/gu, "\uFFFD");
   const lease = parser.createSourceFile(filePath, text, {
     scriptKind: scriptKindFor(filePath),
   });
@@ -43,9 +44,11 @@ function withSource<T>(
   }
 }
 
-function commentFingerprint(content: string): string {
-  const scanner = ts.createScanner(false, ts.LanguageVariant.Standard, content);
-  const comments = [ts.getShebang(content) ?? ""];
+/** Lists the comments in text that holds no tokens. */
+function commentsIn(trivia: string): string[] {
+  const comments: string[] = [];
+  if (!trivia.trim()) return comments;
+  const scanner = ts.createScanner(false, ts.LanguageVariant.Standard, trivia);
   for (let token = scanner.scan(); token !== ts.SyntaxKind.EndOfFile; token = scanner.scan()) {
     if (
       token === ts.SyntaxKind.SingleLineCommentTrivia ||
@@ -55,7 +58,19 @@ function commentFingerprint(content: string): string {
       comments.push(scanner.getTokenText().replace(/\r\n/g, "\n"));
     }
   }
-  return comments.join("\u0000");
+  return comments;
+}
+
+/** Collapses JSX text the way the compiler does, so indentation is not content. */
+function jsxTextContent(text: string): string {
+  const lines = text.split(/\r?\n/);
+  return lines
+    .map((line, index) => {
+      const start = index === 0 ? line : line.replace(/^[ \t]+/, "");
+      return index === lines.length - 1 ? start : start.replace(/[ \t]+$/, "");
+    })
+    .filter(Boolean)
+    .join(" ");
 }
 
 function hasModuleSpecifier(
@@ -82,31 +97,49 @@ function allModuleSpecifiers(sourceFile: ts.SourceFile): Map<number, string> {
   return replacements;
 }
 
-/** Serializes a subtree, substituting the nodes that start at the given offsets. */
+/**
+ * Serializes a subtree with the text of every token, substituting the module
+ * specifiers that start at the given offsets. Text comes from `content` because
+ * the parser's copy has non-UTF-8 bytes replaced.
+ */
 function syntaxFingerprint(
   sourceFile: ts.SourceFile,
+  content: string,
   root: ts.Node,
   moduleReplacements: ReadonlyMap<number, string>,
+  includeComments: boolean,
 ): string {
   const tokens: string[] = [];
+  let previousEnd = root.pos;
+  const push = (label: string | number, start: number, end: number, text: string): void => {
+    if (includeComments) {
+      for (const comment of commentsIn(content.slice(previousEnd, start))) {
+        tokens.push(`comment:${JSON.stringify(comment)}`);
+      }
+    }
+    previousEnd = Math.max(previousEnd, end);
+    tokens.push(`${label}:${JSON.stringify(text)}`);
+  };
   const visit = (node: ts.Node): void => {
-    if (node.kind === ts.SyntaxKind.EndOfFile) return;
-    const replacement = moduleReplacements.get(node.getStart(sourceFile));
+    // JSDoc is a comment, so the gap before the next token covers it.
+    if (node.kind === ts.SyntaxKind.JSDoc) return;
+    const start = node.getStart(sourceFile);
+    const replacement = moduleReplacements.get(start);
     if (replacement !== undefined && ts.isStringLiteral(node)) {
-      tokens.push(`module:${replacement}`);
+      push("module", start, node.end, replacement);
+      return;
+    }
+    if (ts.isJsxText(node)) {
+      // Leading whitespace and comment-like text are content here, not trivia.
+      push(node.kind, node.pos, node.end, jsxTextContent(content.slice(node.pos, node.end)));
       return;
     }
 
     const children = node.getChildren(sourceFile);
     if (children.length === 0) {
-      const hasText =
-        ts.isIdentifier(node) ||
-        ts.isStringLiteral(node) ||
-        ts.isNoSubstitutionTemplateLiteral(node) ||
-        ts.isNumericLiteral(node) ||
-        ts.isBigIntLiteral(node) ||
-        ts.isRegularExpressionLiteral(node);
-      tokens.push(hasText ? `${node.kind}:${node.getText(sourceFile)}` : String(node.kind));
+      // A CRLF inside a template literal means LF.
+      const text = content.slice(start, node.end).replace(/\r\n/g, "\n");
+      push(node.kind, start, node.end, text);
       return;
     }
     tokens.push(`(${node.kind}`);
@@ -130,11 +163,13 @@ export function semanticFingerprint(
   const syntax = withSource(parser, filePath, content, (sourceFile) =>
     syntaxFingerprint(
       sourceFile,
+      content,
       sourceFile,
       moduleReplacements === "all" ? allModuleSpecifiers(sourceFile) : moduleReplacements,
+      true,
     ),
   );
-  return `${syntax}|comments:${commentFingerprint(content)}`;
+  return `${ts.getShebang(content) ?? ""}|${syntax}`;
 }
 
 export interface StaticModuleReference {
@@ -162,13 +197,15 @@ export function extractStaticModuleReferences(
         specifier: moduleSpecifier.text,
         specifierStart: start,
         specifierEnd: moduleSpecifier.getEnd(),
-        rawSpecifier: moduleSpecifier.getText(sourceFile),
+        rawSpecifier: content.slice(start, moduleSpecifier.getEnd()),
         line: sourceFile.getLineAndCharacterOfPosition(start).line + 1,
         sideEffectOnly: ts.isImportDeclaration(statement) && !statement.importClause,
         structuralKey: syntaxFingerprint(
           sourceFile,
+          content,
           statement,
           new Map([[start, "<specifier>"]]),
+          false,
         ),
       };
     }),

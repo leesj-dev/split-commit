@@ -7,7 +7,11 @@ import {
 } from "node:fs";
 import path from "node:path";
 import type { WorkingTreeChange } from "../types.js";
-import { runGit, tryGit } from "./runGit.js";
+import { runGit, runGitBytes, tryGit } from "./runGit.js";
+import { decodeText } from "./sourceText.js";
+
+/** The mode Git records for a submodule, whose object is a commit. */
+export const GITLINK_MODE = "160000";
 
 function parseNameStatus(output: string): WorkingTreeChange[] {
   const fields = output.split("\0");
@@ -47,12 +51,27 @@ function parseNameStatus(output: string): WorkingTreeChange[] {
 }
 
 function readHeadFile(root: string, filePath: string): string {
-  return runGit(root, ["show", `HEAD:${filePath}`]);
+  return decodeText(runGitBytes(root, ["cat-file", "blob", `HEAD:${filePath}`]));
 }
 
 function readHeadMode(root: string, filePath: string): string | undefined {
   const output = runGit(root, ["ls-tree", "HEAD", "--", filePath]).trim();
   return output ? output.split(/\s+/, 1)[0] : undefined;
+}
+
+export function submoduleCommit(root: string, filePath: string): string {
+  return runGit(path.join(root, filePath), ["rev-parse", "HEAD"]).trim();
+}
+
+/** Edits inside a submodule belong to its own repository, not to this one. */
+function isSubmoduleWithSameCommit(root: string, change: WorkingTreeChange): boolean {
+  return (
+    change.status === "modified" &&
+    change.oldMode === GITLINK_MODE &&
+    change.newMode === GITLINK_MODE &&
+    runGit(root, ["rev-parse", `HEAD:${change.oldPath}`]).trim() ===
+      submoduleCommit(root, change.newPath!)
+  );
 }
 
 export function regularFileMode(stat: Stats): string {
@@ -64,7 +83,7 @@ function readWorkingFile(root: string, filePath: string): string | undefined {
   if (!existsSync(absolutePath)) return undefined;
   return lstatSync(absolutePath).isSymbolicLink()
     ? readlinkSync(absolutePath)
-    : readFileSync(absolutePath, "utf8");
+    : decodeText(readFileSync(absolutePath));
 }
 
 function readWorkingMode(root: string, filePath: string): string | undefined {
@@ -72,6 +91,7 @@ function readWorkingMode(root: string, filePath: string): string | undefined {
   if (!existsSync(absolutePath)) return undefined;
   const stat = lstatSync(absolutePath);
   if (stat.isSymbolicLink()) return "120000";
+  if (stat.isDirectory()) return GITLINK_MODE;
   if (!stat.isFile()) return undefined;
   return regularFileMode(stat);
 }
@@ -110,6 +130,12 @@ export function collectChanges(cwd = process.cwd()): CollectedChanges {
   ])
     .split("\0")
     .filter(Boolean);
+  const nestedRepository = untrackedPaths.find((filePath) => filePath.endsWith("/"));
+  if (nestedRepository) {
+    throw new Error(
+      `Untracked nested Git repository: ${nestedRepository} (ignore it or add it as a submodule)`,
+    );
+  }
 
   // A staged deletion followed by an untracked recreation at the same path is
   // one working-tree modification, not a delete/add pair.
@@ -134,22 +160,24 @@ export function collectChanges(cwd = process.cwd()): CollectedChanges {
 
   for (const change of changes) {
     if (change.oldPath) {
-      change.oldContent = readHeadFile(root, change.oldPath);
       const mode = readHeadMode(root, change.oldPath);
       if (mode) change.oldMode = mode;
+      if (mode !== GITLINK_MODE) change.oldContent = readHeadFile(root, change.oldPath);
     }
     if (change.newPath) {
-      const content = readWorkingFile(root, change.newPath);
-      if (content !== undefined) change.newContent = content;
       const mode = readWorkingMode(root, change.newPath);
       if (mode) change.newMode = mode;
+      const content =
+        mode === GITLINK_MODE ? undefined : readWorkingFile(root, change.newPath);
+      if (content !== undefined) change.newContent = content;
     }
   }
 
-  changes.sort((left, right) =>
+  const committable = changes.filter((change) => !isSubmoduleWithSameCommit(root, change));
+  committable.sort((left, right) =>
     (left.newPath ?? left.oldPath ?? "").localeCompare(
       right.newPath ?? right.oldPath ?? "",
     ),
   );
-  return { root, changes };
+  return { root, changes: committable };
 }

@@ -4,13 +4,16 @@ import type {
   ConfirmedMove,
   WorkingTreeChange,
 } from "../types.js";
-import { collectChanges } from "../git/collectChanges.js";
+import { collectChanges, GITLINK_MODE } from "../git/collectChanges.js";
 import { detectRenames } from "../git/detectRenames.js";
+import { encodeText } from "../git/sourceText.js";
+import { matchesHeadBlob } from "../git/temporaryIndex.js";
 import { toPosixPath } from "../paths.js";
 import { isSourcePath } from "../ts/astNormalizer.js";
 import { withProject, type ProjectContext } from "../ts/projectLoader.js";
 import { classifyFileMove } from "./fileMove.js";
 import { analyzeModuleUpdates, type ModuleUpdateAnalysis } from "./importPathUpdate.js";
+import { revertModuleEdits } from "./moduleEdits.js";
 
 function displayPath(change: WorkingTreeChange): string {
   if (change.status === "renamed") {
@@ -31,6 +34,37 @@ function behavioral(
     path: displayPath(change),
     reason,
     ...(details ? { details } : {}),
+    confidence: "none",
+  };
+}
+
+function isSubmodule(change: WorkingTreeChange): boolean {
+  return change.oldMode === GITLINK_MODE || change.newMode === GITLINK_MODE;
+}
+
+/** Reports what a syntax-equal change leaves once its module edits are undone. */
+function formattingChange(
+  root: string,
+  change: WorkingTreeChange,
+  { mechanicalEdits, ambiguousEdits }: ModuleUpdateAnalysis,
+): Classification | undefined {
+  const edits = [...mechanicalEdits, ...ambiguousEdits];
+  const reverted = revertModuleEdits(change.newContent!, edits);
+  const modeChanged = change.oldMode !== change.newMode;
+  // Line endings that Git normalizes on commit are not a change.
+  const isUnchanged = () =>
+    reverted === change.oldContent ||
+    matchesHeadBlob(root, change.newPath!, encodeText(reverted));
+  if (edits.length > 0 && !modeChanged && isUnchanged()) return undefined;
+  return {
+    side: "ambiguous",
+    kind: "unsupported-formatting",
+    path: displayPath(change),
+    reason: "AST and comments are unchanged, but standalone formatting certification is deferred",
+    details: [
+      ...(modeChanged ? [`File mode changed: ${change.oldMode} → ${change.newMode}`] : []),
+      "Ambiguous changes are assigned to commit A by default",
+    ],
     confidence: "none",
   };
 }
@@ -81,7 +115,7 @@ function classifyChanges(
     if (movedChanges.has(change)) continue;
 
     const candidatePath = change.newPath ?? change.oldPath;
-    if (!candidatePath || !isSourcePath(candidatePath)) {
+    if (!candidatePath || !isSourcePath(candidatePath) || isSubmodule(change)) {
       behavioralChanges.push(
         behavioral(
           change,
@@ -121,18 +155,12 @@ function classifyChanges(
             ],
           ),
         );
-      } else if (
-        moduleAnalysis.mechanical.length === 0 &&
-        moduleAnalysis.ambiguous.length === 0
-      ) {
-        ambiguous.push({
-          side: "ambiguous",
-          kind: "unsupported-formatting",
-          path: displayPath(change),
-          reason: "AST and comments are unchanged, but standalone formatting certification is deferred",
-          details: ["Ambiguous changes are assigned to commit A by default"],
-          confidence: "none",
-        });
+      } else {
+        const formatting = formattingChange(root, change, moduleAnalysis);
+        if (formatting) {
+          moduleAnalysis.formatting = formatting;
+          ambiguous.push(formatting);
+        }
       }
       continue;
     }

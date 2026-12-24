@@ -72,7 +72,9 @@ export function createHeadOverlay(
     },
     readFile(fileName) {
       const filePath = path.resolve(fileName);
-      if (oldFiles.has(filePath)) return oldFiles.get(filePath);
+      const content = oldFiles.get(filePath);
+      // The compiler rejects the lone surrogates that stand for non-UTF-8 bytes.
+      if (content !== undefined) return content.replace(/\p{Surrogate}/gu, "\uFFFD");
       return hidden.has(filePath) ? undefined : serverFS.useOS;
     },
     directoryExists: (directoryName) =>

@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto";
 import { analyzeRepositoryDetailed } from "../classifier/classify.js";
-import type { ModuleSpecifierEdit } from "../classifier/importPathUpdate.js";
+import type { ModuleUpdateAnalysis } from "../classifier/importPathUpdate.js";
+import { applyModuleEdits, revertModuleEdits } from "../classifier/moduleEdits.js";
 import { headCommit, headTree } from "../git/runGit.js";
+import { encodeText } from "../git/sourceText.js";
 import {
   reviewAmbiguous,
   reviewedDestination,
@@ -13,46 +15,44 @@ import {
   readWorkingTreeEntry,
   type IndexOperation,
 } from "../git/temporaryIndex.js";
-import { toPosixPath } from "../paths.js";
 import type {
   AmbiguousReviewResult,
+  Classification,
   WorkingTreeChange,
 } from "../types.js";
 import type { PatchMetadata, SplitPlan } from "./types.js";
 
-interface TextReplacement {
-  start: number;
-  end: number;
-  expected: string;
-  replacement: string;
-}
+/** The A side of a modified source file, or null when all of it belongs to B. */
+function modifiedSourceForA(
+  change: WorkingTreeChange,
+  analysis: ModuleUpdateAnalysis,
+  review: AmbiguousReviewResult | undefined,
+): IndexOperation | null {
+  const isForA = (classification: Classification) =>
+    reviewedDestination(classification, review) === "A";
+  const ambiguousForA = analysis.ambiguousEdits.filter((edit) => isForA(edit.classification));
+  const set = (mode: string | undefined, content: string): IndexOperation => ({
+    kind: "set",
+    path: change.newPath!,
+    mode: mode ?? "100644",
+    content: encodeText(content),
+  });
 
-function replaceRanges(content: string, replacements: TextReplacement[]): string {
-  let result = content;
-  for (const replacement of [...replacements].sort((left, right) => right.start - left.start)) {
-    if (content.slice(replacement.start, replacement.end) !== replacement.expected) {
-      throw new Error("Source changed while building a semantic module-path patch");
-    }
-    result =
-      result.slice(0, replacement.start) +
-      replacement.replacement +
-      result.slice(replacement.end);
+  if (
+    analysis.hasBehavioralRemainder ||
+    (analysis.formatting && isForA(analysis.formatting))
+  ) {
+    const editsForB = [
+      ...analysis.mechanicalEdits,
+      ...analysis.ambiguousEdits.filter((edit) => !isForA(edit.classification)),
+    ];
+    return set(
+      change.newMode ?? change.oldMode,
+      revertModuleEdits(change.newContent!, editsForB),
+    );
   }
-  return result;
-}
-
-function aContent(newContent: string, edits: ModuleSpecifierEdit[]): Buffer {
-  return Buffer.from(
-    replaceRanges(
-      newContent,
-      edits.map((edit) => ({
-        start: edit.newStart,
-        end: edit.newEnd,
-        expected: edit.newRaw,
-        replacement: edit.oldRaw,
-      })),
-    ),
-  );
+  if (ambiguousForA.length === 0) return null;
+  return set(change.oldMode, applyModuleEdits(change.oldContent!, ambiguousForA));
 }
 
 function wholeWorkingTreeChange(
@@ -120,30 +120,9 @@ export function buildSplitPlan(
     if (movedChanges.has(change)) continue;
 
     const moduleAnalysis = moduleAnalyses.get(change);
-    if (moduleAnalysis && change.newPath && change.newContent !== undefined) {
-      const displayPath = toPosixPath(change.newPath);
-      const belongsToA =
-        moduleAnalysis.hasBehavioralRemainder ||
-        report.ambiguous.some(
-          (classification) =>
-            classification.path === displayPath &&
-            reviewedDestination(classification, aiReview) === "A",
-        );
-
-      if (belongsToA) {
-        operationsA.push({
-          kind: "set",
-          path: change.newPath,
-          mode: change.newMode ?? change.oldMode ?? "100644",
-          content: aContent(change.newContent, [
-            ...moduleAnalysis.mechanicalEdits,
-            ...moduleAnalysis.ambiguousEdits.filter(
-              ({ classification }) =>
-                reviewedDestination(classification, aiReview) === "B",
-            ),
-          ]),
-        });
-      }
+    if (moduleAnalysis) {
+      const operation = modifiedSourceForA(change, moduleAnalysis, aiReview);
+      if (operation) operationsA.push(operation);
       continue;
     }
 

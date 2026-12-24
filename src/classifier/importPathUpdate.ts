@@ -8,6 +8,7 @@ import {
 } from "../ts/astNormalizer.js";
 import { compareResolutions, displayTarget } from "../ts/moduleResolver.js";
 import type { ProjectContext } from "../ts/projectLoader.js";
+import type { ModuleSpecifierEdit } from "./moduleEdits.js";
 
 interface PairedReference {
   oldReference: StaticModuleReference;
@@ -21,15 +22,8 @@ export interface ModuleUpdateAnalysis {
   ambiguousEdits: AmbiguousModuleSpecifierEdit[];
   /** Syntax or comments differ beyond the paired module specifiers. */
   hasBehavioralRemainder: boolean;
-}
-
-export interface ModuleSpecifierEdit {
-  oldStart: number;
-  oldEnd: number;
-  oldRaw: string;
-  newStart: number;
-  newEnd: number;
-  newRaw: string;
+  /** Set when only formatting or the file mode differs beyond the edits. */
+  formatting?: Classification;
 }
 
 export interface AmbiguousModuleSpecifierEdit extends ModuleSpecifierEdit {

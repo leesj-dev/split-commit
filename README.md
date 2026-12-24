@@ -148,7 +148,7 @@ B.
 | --- | --- |
 | `unresolved-module-update` | Old and new module specifiers do not resolve to a proven-identical target. |
 | `unsafe-module-update` | A side-effect-only import changed, so module initialization order may be observable. |
-| `unsupported-formatting` | AST and comments are unchanged, but standalone formatting is not yet certified as mechanical. |
+| `unsupported-formatting` | AST and comments are unchanged, but formatting or the file mode is, alone or next to an import-path update. Neither is certified as mechanical. |
 
 A single file can contain both kinds of changes. For example, if `App.ts` changes an import path and also changes component logic, the logic goes to A and the verified import edit goes to B.
 

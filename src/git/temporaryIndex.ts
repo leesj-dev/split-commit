@@ -12,13 +12,14 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { regularFileMode } from "./collectChanges.js";
+import { GITLINK_MODE, regularFileMode, submoduleCommit } from "./collectChanges.js";
 import { commandErrorMessage, headCommit, headTree } from "./runGit.js";
 
 export interface SetIndexOperation {
   kind: "set";
   path: string;
   mode: string;
+  /** File bytes, a link target, or for a submodule its commit id. */
   content: Buffer;
 }
 
@@ -105,8 +106,29 @@ export function readWorkingTreeEntry(
   if (stat.isSymbolicLink()) {
     return { mode: "120000", content: Buffer.from(readlinkSync(absolutePath)) };
   }
+  if (stat.isDirectory()) {
+    return { mode: GITLINK_MODE, content: Buffer.from(submoduleCommit(root, filePath)) };
+  }
   if (!stat.isFile()) throw new Error(`Cannot stage non-file path: ${filePath}`);
   return { mode: regularFileMode(stat), content: readFileSync(absolutePath) };
+}
+
+function writeObject(
+  root: string,
+  { mode, path: filePath, content }: SetIndexOperation,
+  env: NodeJS.ProcessEnv,
+): string {
+  if (mode === GITLINK_MODE) return content.toString("utf8");
+  const filter = mode === "120000" ? [] : ["--path", filePath];
+  return gitText(root, ["hash-object", "-w", ...filter, "--stdin"], { env, input: content });
+}
+
+/** Whether Git would store this content as the blob HEAD has at the path. */
+export function matchesHeadBlob(root: string, filePath: string, content: Buffer): boolean {
+  return (
+    gitText(root, ["hash-object", "--path", filePath, "--stdin"], { input: content }) ===
+    gitText(root, ["rev-parse", `HEAD:${filePath}`])
+  );
 }
 
 function buildTreeFromOperations(
@@ -122,11 +144,7 @@ function buildTreeFromOperations(
   }
   for (const operation of operations) {
     if (operation.kind !== "set") continue;
-    const hashArguments =
-      operation.mode === "120000"
-        ? ["hash-object", "-w", "--stdin"]
-        : ["hash-object", "-w", "--path", operation.path, "--stdin"];
-    const objectId = gitText(root, hashArguments, { env, input: operation.content });
+    const objectId = writeObject(root, operation, env);
     gitBuffer(
       root,
       ["update-index", "--add", "--cacheinfo", operation.mode, objectId, operation.path],
@@ -135,6 +153,17 @@ function buildTreeFromOperations(
   }
   return gitText(root, ["write-tree"], { env });
 }
+
+/** Undoes user configuration that would make a patch `git apply` cannot read. */
+const PORTABLE_DIFF_OPTIONS = [
+  "--no-ext-diff",
+  "--no-textconv",
+  "--src-prefix=a/",
+  "--dst-prefix=b/",
+  "--unified=3",
+  "--submodule=short",
+  "--ignore-submodules=none",
+];
 
 function diffTrees(
   root: string,
@@ -150,6 +179,7 @@ function diffTrees(
       "--full-index",
       "--find-renames",
       "--no-color",
+      ...PORTABLE_DIFF_OPTIONS,
       fromTreeId,
       toTreeId,
       "--",
@@ -207,10 +237,15 @@ export function stageBuiltPatch(
   assertCleanIndex(root);
   if (built.patch.length === 0) return;
 
-  gitBuffer(root, ["apply", "--cached", "--check", "--binary", "-"], {
-    input: built.patch,
-  });
-  gitBuffer(root, ["apply", "--cached", "--binary", "-"], { input: built.patch });
+  const apply = [
+    "apply",
+    "--cached",
+    "--binary",
+    "--whitespace=nowarn",
+    "--no-ignore-whitespace",
+  ];
+  gitBuffer(root, [...apply, "--check", "-"], { input: built.patch });
+  gitBuffer(root, [...apply, "-"], { input: built.patch });
   const actualTree = gitText(root, ["write-tree"]);
   if (actualTree !== built.treeId) {
     // The command started from a clean index, so HEAD is the exact safe restore point.
