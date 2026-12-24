@@ -97,8 +97,8 @@ export function analyzeModuleUpdates(
   moves: ConfirmedMove[],
 ): ModuleUpdateAnalysis {
   const pairs = pairChangedReferences(
-    extractStaticModuleReferences(filePath, oldContent),
-    extractStaticModuleReferences(filePath, newContent),
+    extractStaticModuleReferences(project.parser, filePath, oldContent),
+    extractStaticModuleReferences(project.parser, filePath, newContent),
   );
   const displayPath = toPosixPath(filePath);
   const containingFile = path.resolve(root, filePath);
@@ -184,7 +184,7 @@ export function analyzeModuleUpdates(
     mechanicalEdits,
     ambiguousEdits,
     hasBehavioralRemainder:
-      semanticFingerprint(filePath, oldContent, oldReplacements) !==
-      semanticFingerprint(filePath, newContent, newReplacements),
+      semanticFingerprint(project.parser, filePath, oldContent, oldReplacements) !==
+      semanticFingerprint(project.parser, filePath, newContent, newReplacements),
   };
 }

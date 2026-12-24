@@ -1,27 +1,12 @@
 import path from "node:path";
-import ts from "typescript";
 import type { ConfirmedMove } from "../types.js";
 import { toPosixPath } from "../paths.js";
-import type { ProjectContext, ProjectSnapshot } from "./projectLoader.js";
+import type { ProjectContext } from "./projectLoader.js";
 
 export interface ResolutionPair {
   oldTarget: string | null;
   newTarget: string | null;
   equivalent: boolean;
-}
-
-function resolveModule(
-  { compilerOptions, host }: ProjectSnapshot,
-  specifier: string,
-  containingFile: string,
-): string | null {
-  const { resolvedModule } = ts.resolveModuleName(
-    specifier,
-    containingFile,
-    compilerOptions,
-    host,
-  );
-  return resolvedModule ? path.resolve(resolvedModule.resolvedFileName) : null;
 }
 
 export function compareResolutions(
@@ -32,8 +17,8 @@ export function compareResolutions(
   newContainingFile: string,
   moves: ConfirmedMove[],
 ): ResolutionPair {
-  const oldTarget = resolveModule(project.old, oldSpecifier, oldContainingFile);
-  const newTarget = resolveModule(project.new, newSpecifier, newContainingFile);
+  const oldTarget = project.resolveOld(oldSpecifier, oldContainingFile);
+  const newTarget = project.resolveNew(newSpecifier, newContainingFile);
   if (!oldTarget || !newTarget) return { oldTarget, newTarget, equivalent: false };
   if (oldTarget === newTarget) return { oldTarget, newTarget, equivalent: true };
 

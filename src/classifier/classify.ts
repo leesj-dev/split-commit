@@ -8,7 +8,7 @@ import { collectChanges } from "../git/collectChanges.js";
 import { detectRenames } from "../git/detectRenames.js";
 import { toPosixPath } from "../paths.js";
 import { isSourcePath } from "../ts/astNormalizer.js";
-import { loadProject } from "../ts/projectLoader.js";
+import { withProject, type ProjectContext } from "../ts/projectLoader.js";
 import { classifyFileMove } from "./fileMove.js";
 import { analyzeModuleUpdates, type ModuleUpdateAnalysis } from "./importPathUpdate.js";
 
@@ -61,7 +61,14 @@ export interface DetailedAnalysis {
 
 export function analyzeRepositoryDetailed(cwd = process.cwd()): DetailedAnalysis {
   const { root, changes } = collectChanges(cwd);
-  const project = loadProject(root, changes);
+  return withProject(root, changes, (project) => classifyChanges(root, changes, project));
+}
+
+function classifyChanges(
+  root: string,
+  changes: WorkingTreeChange[],
+  project: ProjectContext,
+): DetailedAnalysis {
   const { confirmed: moves, rejected } = detectRenames(root, changes, project);
   const mechanical = moves.map(classifyFileMove);
   const behavioralChanges: Classification[] = [];

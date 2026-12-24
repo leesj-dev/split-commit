@@ -1,5 +1,6 @@
 import path from "node:path";
-import ts from "typescript";
+import * as ts from "typescript/ast";
+import type { API } from "typescript/sync";
 
 const SOURCE_EXTENSIONS = new Set([
   ".ts",
@@ -24,29 +25,31 @@ function scriptKindFor(filePath: string): ts.ScriptKind {
   return ts.ScriptKind.TS;
 }
 
-function parseSource(filePath: string, content: string): ts.SourceFile {
-  return ts.createSourceFile(
-    filePath,
-    content,
-    ts.ScriptTarget.Latest,
-    true,
-    scriptKindFor(filePath),
-  );
+function withSource<T>(
+  parser: API,
+  filePath: string,
+  content: string,
+  use: (sourceFile: ts.SourceFile) => T,
+): T {
+  // The compiler drops a leading BOM, which would shift every reported offset.
+  const text = content.replace(/^\uFEFF/, " ");
+  const lease = parser.createSourceFile(filePath, text, {
+    scriptKind: scriptKindFor(filePath),
+  });
+  try {
+    return use(lease.sourceFile);
+  } finally {
+    lease.dispose();
+  }
 }
 
 function commentFingerprint(content: string): string {
-  const scanner = ts.createScanner(
-    ts.ScriptTarget.Latest,
-    false,
-    ts.LanguageVariant.Standard,
-    content,
-  );
-  const comments: string[] = [];
-  for (let token = scanner.scan(); token !== ts.SyntaxKind.EndOfFileToken; token = scanner.scan()) {
+  const scanner = ts.createScanner(false, ts.LanguageVariant.Standard, content);
+  const comments = [ts.getShebang(content) ?? ""];
+  for (let token = scanner.scan(); token !== ts.SyntaxKind.EndOfFile; token = scanner.scan()) {
     if (
       token === ts.SyntaxKind.SingleLineCommentTrivia ||
       token === ts.SyntaxKind.MultiLineCommentTrivia ||
-      token === ts.SyntaxKind.ShebangTrivia ||
       token === ts.SyntaxKind.ConflictMarkerTrivia
     ) {
       comments.push(scanner.getTokenText().replace(/\r\n/g, "\n"));
@@ -58,12 +61,12 @@ function commentFingerprint(content: string): string {
 function hasModuleSpecifier(
   node: ts.Node,
 ): node is (ts.ImportDeclaration | ts.ExportDeclaration) & {
-  moduleSpecifier: ts.StringLiteralLike;
+  moduleSpecifier: ts.StringLiteral;
 } {
   return (
     (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) &&
     node.moduleSpecifier !== undefined &&
-    ts.isStringLiteralLike(node.moduleSpecifier)
+    ts.isStringLiteral(node.moduleSpecifier)
   );
 }
 
@@ -73,7 +76,7 @@ function allModuleSpecifiers(sourceFile: ts.SourceFile): Map<number, string> {
     if (hasModuleSpecifier(node)) {
       replacements.set(node.moduleSpecifier.getStart(sourceFile), "<specifier>");
     }
-    ts.forEachChild(node, visit);
+    node.forEachChild(visit);
   };
   visit(sourceFile);
   return replacements;
@@ -87,9 +90,9 @@ function syntaxFingerprint(
 ): string {
   const tokens: string[] = [];
   const visit = (node: ts.Node): void => {
-    if (node.kind === ts.SyntaxKind.EndOfFileToken) return;
+    if (node.kind === ts.SyntaxKind.EndOfFile) return;
     const replacement = moduleReplacements.get(node.getStart(sourceFile));
-    if (replacement !== undefined && ts.isStringLiteralLike(node)) {
+    if (replacement !== undefined && ts.isStringLiteral(node)) {
       tokens.push(`module:${replacement}`);
       return;
     }
@@ -98,7 +101,8 @@ function syntaxFingerprint(
     if (children.length === 0) {
       const hasText =
         ts.isIdentifier(node) ||
-        ts.isStringLiteralLike(node) ||
+        ts.isStringLiteral(node) ||
+        ts.isNoSubstitutionTemplateLiteral(node) ||
         ts.isNumericLiteral(node) ||
         ts.isBigIntLiteral(node) ||
         ts.isRegularExpressionLiteral(node);
@@ -118,14 +122,19 @@ function syntaxFingerprint(
  * markers, keyed by start offset, or all by one marker for "all".
  */
 export function semanticFingerprint(
+  parser: API,
   filePath: string,
   content: string,
   moduleReplacements: ReadonlyMap<number, string> | "all",
 ): string {
-  const sourceFile = parseSource(filePath, content);
-  const replacements =
-    moduleReplacements === "all" ? allModuleSpecifiers(sourceFile) : moduleReplacements;
-  return `${syntaxFingerprint(sourceFile, sourceFile, replacements)}|comments:${commentFingerprint(content)}`;
+  const syntax = withSource(parser, filePath, content, (sourceFile) =>
+    syntaxFingerprint(
+      sourceFile,
+      sourceFile,
+      moduleReplacements === "all" ? allModuleSpecifiers(sourceFile) : moduleReplacements,
+    ),
+  );
+  return `${syntax}|comments:${commentFingerprint(content)}`;
 }
 
 export interface StaticModuleReference {
@@ -140,35 +149,37 @@ export interface StaticModuleReference {
 }
 
 export function extractStaticModuleReferences(
+  parser: API,
   filePath: string,
   content: string,
 ): StaticModuleReference[] {
-  const sourceFile = parseSource(filePath, content);
-  return sourceFile.statements.filter(hasModuleSpecifier).map((statement) => {
-    const { moduleSpecifier } = statement;
-    const start = moduleSpecifier.getStart(sourceFile);
-    return {
-      kind: ts.isImportDeclaration(statement) ? "import" : "export",
-      specifier: moduleSpecifier.text,
-      specifierStart: start,
-      specifierEnd: moduleSpecifier.getEnd(),
-      rawSpecifier: moduleSpecifier.getText(sourceFile),
-      line: sourceFile.getLineAndCharacterOfPosition(start).line + 1,
-      sideEffectOnly: ts.isImportDeclaration(statement) && !statement.importClause,
-      structuralKey: syntaxFingerprint(
-        sourceFile,
-        statement,
-        new Map([[start, "<specifier>"]]),
-      ),
-    };
-  });
+  return withSource(parser, filePath, content, (sourceFile) =>
+    sourceFile.statements.filter(hasModuleSpecifier).map((statement) => {
+      const { moduleSpecifier } = statement;
+      const start = moduleSpecifier.getStart(sourceFile);
+      return {
+        kind: ts.isImportDeclaration(statement) ? "import" : "export",
+        specifier: moduleSpecifier.text,
+        specifierStart: start,
+        specifierEnd: moduleSpecifier.getEnd(),
+        rawSpecifier: moduleSpecifier.getText(sourceFile),
+        line: sourceFile.getLineAndCharacterOfPosition(start).line + 1,
+        sideEffectOnly: ts.isImportDeclaration(statement) && !statement.importClause,
+        structuralKey: syntaxFingerprint(
+          sourceFile,
+          statement,
+          new Map([[start, "<specifier>"]]),
+        ),
+      };
+    }),
+  );
 }
 
 export function findPathSensitiveConstructs(
+  parser: API,
   filePath: string,
   content: string,
 ): string[] {
-  const sourceFile = parseSource(filePath, content);
   const found = new Set<string>();
   const visit = (node: ts.Node): void => {
     if (ts.isIdentifier(node) && (node.text === "__dirname" || node.text === "__filename")) {
@@ -183,8 +194,8 @@ export function findPathSensitiveConstructs(
         found.add("require()");
       }
     }
-    ts.forEachChild(node, visit);
+    node.forEachChild(visit);
   };
-  visit(sourceFile);
+  withSource(parser, filePath, content, visit);
   return [...found];
 }

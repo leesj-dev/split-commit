@@ -1,126 +1,100 @@
-import { existsSync } from "node:fs";
 import path from "node:path";
-import ts from "typescript";
+import {
+  API,
+  DiagnosticCategory,
+  flattenDiagnosticMessage,
+  JsxEmit,
+  ModuleKind,
+  ModuleResolutionKind,
+  type CompilerOptions,
+} from "typescript/sync";
 import type { WorkingTreeChange } from "../types.js";
+import { createHeadOverlay, isFile } from "./headOverlay.js";
 
-export interface ProjectSnapshot {
-  compilerOptions: ts.CompilerOptions;
-  host: ts.ModuleResolutionHost;
-}
+export type ResolveModule = (specifier: string, containingFile: string) => string | null;
 
+/** Compiler sessions for HEAD and the working tree. */
 export interface ProjectContext {
-  old: ProjectSnapshot;
-  new: ProjectSnapshot;
+  /** Parses source text; does not depend on either tree. */
+  parser: API;
+  resolveOld: ResolveModule;
+  resolveNew: ResolveModule;
 }
 
-function makeOldHost(
-  root: string,
-  changes: WorkingTreeChange[],
-): ts.ModuleResolutionHost & ts.ParseConfigHost {
-  const oldFiles = new Map<string, string>();
-  const hiddenFromOldTree = new Set<string>();
-
-  for (const change of changes) {
-    if (change.oldPath && change.oldContent !== undefined) {
-      oldFiles.set(path.resolve(root, change.oldPath), change.oldContent);
-    }
-    if ((change.status === "added" || change.status === "renamed") && change.newPath) {
-      hiddenFromOldTree.add(path.resolve(root, change.newPath));
-    }
-  }
-
-  return {
-    fileExists(fileName) {
-      const resolved = path.resolve(fileName);
-      if (oldFiles.has(resolved)) return true;
-      if (hiddenFromOldTree.has(resolved)) return false;
-      return ts.sys.fileExists(resolved);
-    },
-    readFile(fileName) {
-      const resolved = path.resolve(fileName);
-      if (oldFiles.has(resolved)) return oldFiles.get(resolved);
-      if (hiddenFromOldTree.has(resolved)) return undefined;
-      return ts.sys.readFile(resolved);
-    },
-    directoryExists(directoryName) {
-      const resolved = path.resolve(directoryName);
-      if ([...oldFiles.keys()].some((fileName) => fileName.startsWith(`${resolved}${path.sep}`))) {
-        return true;
-      }
-      return ts.sys.directoryExists?.(resolved) ?? existsSync(resolved);
-    },
-    getCurrentDirectory: () => root,
-    readDirectory(rootDirectory, extensions, excludes, includes, depth) {
-      const current = ts.sys.readDirectory(
-        rootDirectory,
-        extensions,
-        excludes,
-        includes,
-        depth,
-      );
-      const visible = new Set(
-        current
-          .map((fileName) => path.resolve(fileName))
-          .filter((fileName) => !hiddenFromOldTree.has(fileName)),
-      );
-      for (const fileName of oldFiles.keys()) {
-        if (fileName.startsWith(`${path.resolve(rootDirectory)}${path.sep}`)) {
-          visible.add(fileName);
-        }
-      }
-      return [...visible];
-    },
-    useCaseSensitiveFileNames: ts.sys.useCaseSensitiveFileNames,
-    ...(ts.sys.realpath ? { realpath: ts.sys.realpath } : {}),
-    getDirectories: ts.sys.getDirectories,
-  };
-}
-
-const DEFAULT_COMPILER_OPTIONS: ts.CompilerOptions = {
+const DEFAULT_COMPILER_OPTIONS: CompilerOptions = {
   allowJs: true,
-  jsx: ts.JsxEmit.Preserve,
-  module: ts.ModuleKind.ESNext,
-  moduleResolution: ts.ModuleResolutionKind.Bundler,
+  jsx: JsxEmit.Preserve,
+  module: ModuleKind.ESNext,
+  moduleResolution: ModuleResolutionKind.Bundler,
 };
 
-function parseCompilerOptions(
-  configPath: string | null,
-  host: ts.ParseConfigHost,
-): ts.CompilerOptions {
-  if (!configPath || !host.fileExists(configPath)) return DEFAULT_COMPILER_OPTIONS;
-  const loaded = ts.readConfigFile(configPath, host.readFile);
-  if (loaded.error) {
-    throw new Error(ts.flattenDiagnosticMessageText(loaded.error.messageText, "\n"));
+function findConfigPath(
+  root: string,
+  fileExists: (filePath: string) => boolean,
+): string | null {
+  for (let directory = root; ; directory = path.dirname(directory)) {
+    const candidate = path.join(directory, "tsconfig.json");
+    if (fileExists(candidate)) return candidate;
+    if (directory === path.dirname(directory)) return null;
   }
-  const parsed = ts.parseJsonConfigFileContent(
-    loaded.config,
-    host,
-    path.dirname(configPath),
-  );
-  const errors = parsed.errors.filter(
-    (diagnostic) => diagnostic.category === ts.DiagnosticCategory.Error,
-  );
-  if (errors.length > 0) {
-    throw new Error(
-      errors
-        .map((diagnostic) => ts.flattenDiagnosticMessageText(diagnostic.messageText, "\n"))
-        .join("\n"),
-    );
-  }
-  return parsed.options;
 }
 
-export function loadProject(
+/**
+ * TypeScript 7 no longer resolves bare specifiers through `baseUrl`. Express it
+ * as the equivalent catch-all `paths` entry so those projects keep resolving.
+ */
+function withBaseUrlPaths(options: CompilerOptions): CompilerOptions {
+  const { baseUrl } = options as { baseUrl?: unknown };
+  if (typeof baseUrl !== "string" || options.paths?.["*"]) return options;
+  return { ...options, paths: { ...options.paths, "*": [`${baseUrl}/*`] } };
+}
+
+function loadCompilerOptions(
+  api: API,
+  configPath: string | null,
+  fileExists: (filePath: string) => boolean,
+): CompilerOptions {
+  if (!configPath || !fileExists(configPath)) return DEFAULT_COMPILER_OPTIONS;
+  const { error } = api.readConfigFile(configPath);
+  if (error) throw new Error(flattenDiagnosticMessage(error, "\n"));
+  const { options, errors } = api.parseConfigFile(configPath);
+  const messages = errors
+    .filter((diagnostic) => diagnostic.category === DiagnosticCategory.Error)
+    .map((diagnostic) => flattenDiagnosticMessage(diagnostic, "\n"));
+  if (messages.length > 0) throw new Error(messages.join("\n"));
+  return withBaseUrlPaths(options);
+}
+
+function moduleResolver(api: API, options: CompilerOptions): ResolveModule {
+  const resolver = api.createModuleResolver(options);
+  return (specifier, containingFile) => {
+    const { resolvedModule } = resolver.resolveModuleName(
+      specifier,
+      path.dirname(containingFile),
+    );
+    return resolvedModule ? path.resolve(resolvedModule.resolvedFileName) : null;
+  };
+}
+
+/** Runs `use` with compiler processes that are shut down when it returns. */
+export function withProject<T>(
   root: string,
   changes: WorkingTreeChange[],
-): ProjectContext {
-  const oldHost = makeOldHost(root, changes);
-  const configPath =
-    ts.findConfigFile(root, ts.sys.fileExists, "tsconfig.json") ??
-    ts.findConfigFile(root, oldHost.fileExists, "tsconfig.json") ??
-    null;
-  return {
-    old: { compilerOptions: parseCompilerOptions(configPath, oldHost), host: oldHost },
-    new: { compilerOptions: parseCompilerOptions(configPath, ts.sys), host: ts.sys },
-  };
+  use: (project: ProjectContext) => T,
+): T {
+  const overlay = createHeadOverlay(root, changes);
+  const { hasFile, ...fs } = overlay;
+  const newApi = new API({ cwd: root });
+  const oldApi = new API({ cwd: root, fs });
+  try {
+    const configPath = findConfigPath(root, isFile) ?? findConfigPath(root, hasFile);
+    return use({
+      parser: newApi,
+      resolveOld: moduleResolver(oldApi, loadCompilerOptions(oldApi, configPath, hasFile)),
+      resolveNew: moduleResolver(newApi, loadCompilerOptions(newApi, configPath, isFile)),
+    });
+  } finally {
+    oldApi.close();
+    newApi.close();
+  }
 }

@@ -9,6 +9,7 @@ import {
   type StaticModuleReference,
 } from "../ts/astNormalizer.js";
 import { compareResolutions, displayTarget } from "../ts/moduleResolver.js";
+import type { API } from "typescript/sync";
 import type { ProjectContext } from "../ts/projectLoader.js";
 
 /** One side of a possible move: a source file removed from or added to the tree. */
@@ -31,21 +32,22 @@ interface ReferencedCandidate extends MoveCandidate {
 }
 
 function endpoint(
+  parser: API,
   filePath: string | undefined,
   content: string | undefined,
   mode: string | undefined,
 ): Endpoint | null {
   if (!filePath || content === undefined || !isSourcePath(filePath)) return null;
-  const fingerprint = semanticFingerprint(filePath, content, "all");
+  const fingerprint = semanticFingerprint(parser, filePath, content, "all");
   return { path: filePath, content, mode, fingerprint };
 }
 
-function oldEndpoint(change: WorkingTreeChange): Endpoint | null {
-  return endpoint(change.oldPath, change.oldContent, change.oldMode);
+function oldEndpoint(parser: API, change: WorkingTreeChange): Endpoint | null {
+  return endpoint(parser, change.oldPath, change.oldContent, change.oldMode);
 }
 
-function newEndpoint(change: WorkingTreeChange): Endpoint | null {
-  return endpoint(change.newPath, change.newContent, change.newMode);
+function newEndpoint(parser: API, change: WorkingTreeChange): Endpoint | null {
+  return endpoint(parser, change.newPath, change.newContent, change.newMode);
 }
 
 function groupByFingerprint(endpoints: Endpoint[]): Map<string, Endpoint[]> {
@@ -71,10 +73,13 @@ function structuralFailure(candidate: MoveCandidate): string | null {
   return null;
 }
 
-function hazardFailure({ old: before, new: after }: MoveCandidate): string | null {
+function hazardFailure(
+  parser: API,
+  { old: before, new: after }: MoveCandidate,
+): string | null {
   const hazards = new Set([
-    ...findPathSensitiveConstructs(before.path, before.content),
-    ...findPathSensitiveConstructs(after.path, after.content),
+    ...findPathSensitiveConstructs(parser, before.path, before.content),
+    ...findPathSensitiveConstructs(parser, after.path, after.content),
   ]);
   return hazards.size > 0
     ? `Path-sensitive construct prevents move proof: ${[...hazards].join(", ")}`
@@ -82,10 +87,11 @@ function hazardFailure({ old: before, new: after }: MoveCandidate): string | nul
 }
 
 function pairReferences(
+  parser: API,
   candidate: MoveCandidate,
 ): ReferencedCandidate["references"] | string {
-  const before = extractStaticModuleReferences(candidate.old.path, candidate.old.content);
-  const after = extractStaticModuleReferences(candidate.new.path, candidate.new.content);
+  const before = extractStaticModuleReferences(parser, candidate.old.path, candidate.old.content);
+  const after = extractStaticModuleReferences(parser, candidate.new.path, candidate.new.content);
   if (before.length !== after.length) return "Static module reference count changed";
   const references = before.map((reference, index) => ({
     old: reference,
@@ -122,8 +128,8 @@ export function detectRenames(
   const renamedTo: Endpoint[] = [];
   for (const change of changes) {
     if (change.status === "modified") continue;
-    const before = change.status === "added" ? null : oldEndpoint(change);
-    const after = change.status === "deleted" ? null : newEndpoint(change);
+    const before = change.status === "added" ? null : oldEndpoint(project.parser, change);
+    const after = change.status === "deleted" ? null : newEndpoint(project.parser, change);
     if (change.status === "deleted" && before) deletions.push(before);
     if (change.status === "added" && after) additions.push(after);
     if (change.status !== "renamed") continue;
@@ -161,9 +167,9 @@ export function detectRenames(
     const failure =
       structuralFailure(candidate) ??
       (isUnique
-        ? hazardFailure(candidate)
+        ? hazardFailure(project.parser, candidate)
         : "Normalized content has multiple changed predecessors or successors");
-    const references = failure ?? pairReferences(candidate);
+    const references = failure ?? pairReferences(project.parser, candidate);
     if (typeof references === "string") reject(candidate, references);
     else active.push({ ...candidate, references });
   }
