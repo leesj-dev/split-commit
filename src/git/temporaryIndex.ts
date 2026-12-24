@@ -12,6 +12,8 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { regularFileMode } from "./collectChanges.js";
+import { commandErrorMessage, headCommit, headTree } from "./runGit.js";
 
 export interface SetIndexOperation {
   kind: "set";
@@ -60,25 +62,25 @@ function gitBuffer(root: string, args: string[], options: GitOptions = {}): Buff
       ...(options.env ? { env: options.env } : {}),
     });
   } catch (error) {
-    const stderr =
-      error && typeof error === "object" && "stderr" in error
-        ? Buffer.from(error.stderr as Uint8Array).toString("utf8")
-        : String(error);
-    throw new Error(`git ${args.join(" ")} failed: ${stderr.trim()}`);
+    throw new Error(`git ${args.join(" ")} failed: ${commandErrorMessage(error)}`);
   } finally {
     if (inputDescriptor !== undefined) closeSync(inputDescriptor);
     if (inputDirectory) rmSync(inputDirectory, { recursive: true, force: true });
   }
 }
 
+function gitText(root: string, args: string[], options: GitOptions = {}): string {
+  return gitBuffer(root, args, options).toString("utf8").trim();
+}
+
 function temporaryIndexEnvironment(
   root: string,
   temporaryDirectory: string,
 ): NodeJS.ProcessEnv {
-  const commonDirectoryValue = gitBuffer(root, ["rev-parse", "--git-common-dir"])
-    .toString("utf8")
-    .trim();
-  const commonDirectory = path.resolve(root, commonDirectoryValue);
+  const commonDirectory = path.resolve(
+    root,
+    gitText(root, ["rev-parse", "--git-common-dir"]),
+  );
   const realObjectDirectory = path.join(commonDirectory, "objects");
   const temporaryObjectDirectory = path.join(temporaryDirectory, "objects");
   mkdirSync(temporaryObjectDirectory, { recursive: true });
@@ -104,10 +106,7 @@ export function readWorkingTreeEntry(
     return { mode: "120000", content: Buffer.from(readlinkSync(absolutePath)) };
   }
   if (!stat.isFile()) throw new Error(`Cannot stage non-file path: ${filePath}`);
-  return {
-    mode: stat.mode & 0o111 ? "100755" : "100644",
-    content: readFileSync(absolutePath),
-  };
+  return { mode: regularFileMode(stat), content: readFileSync(absolutePath) };
 }
 
 function buildTreeFromOperations(
@@ -116,36 +115,25 @@ function buildTreeFromOperations(
   env: NodeJS.ProcessEnv,
 ): string {
   gitBuffer(root, ["read-tree", "HEAD"], { env });
-  const removals = new Set(
-    operations.filter((operation) => operation.kind === "remove").map(({ path }) => path),
-  );
-  const additions = new Map(
-    operations
-      .filter((operation): operation is SetIndexOperation => operation.kind === "set")
-      .map((operation) => [operation.path, operation]),
-  );
-
-  for (const filePath of removals) {
-    gitBuffer(root, ["update-index", "--force-remove", "--", filePath], { env });
+  // Remove first so that a path both removed and set ends up set.
+  for (const operation of operations) {
+    if (operation.kind !== "remove") continue;
+    gitBuffer(root, ["update-index", "--force-remove", "--", operation.path], { env });
   }
-  for (const operation of additions.values()) {
+  for (const operation of operations) {
+    if (operation.kind !== "set") continue;
     const hashArguments =
       operation.mode === "120000"
         ? ["hash-object", "-w", "--stdin"]
         : ["hash-object", "-w", "--path", operation.path, "--stdin"];
-    const objectId = gitBuffer(root, hashArguments, {
-      env,
-      input: operation.content,
-    })
-      .toString("utf8")
-      .trim();
+    const objectId = gitText(root, hashArguments, { env, input: operation.content });
     gitBuffer(
       root,
       ["update-index", "--add", "--cacheinfo", operation.mode, objectId, operation.path],
       { env },
     );
   }
-  return gitBuffer(root, ["write-tree"], { env }).toString("utf8").trim();
+  return gitText(root, ["write-tree"], { env });
 }
 
 function diffTrees(
@@ -178,9 +166,7 @@ export function buildSequentialPatches(
   const temporaryDirectory = mkdtempSync(path.join(tmpdir(), "split-commit-index-"));
   const env = temporaryIndexEnvironment(root, temporaryDirectory);
   try {
-    const baseTreeId = gitBuffer(root, ["rev-parse", "HEAD^{tree}"], { env })
-      .toString("utf8")
-      .trim();
+    const baseTreeId = headTree(root);
     const treeA = buildTreeFromOperations(root, operationsA, env);
     const finalTree = buildTreeFromOperations(root, finalOperations, env);
     return {
@@ -190,10 +176,6 @@ export function buildSequentialPatches(
   } finally {
     rmSync(temporaryDirectory, { recursive: true, force: true });
   }
-}
-
-function currentHead(root: string): string {
-  return gitBuffer(root, ["rev-parse", "HEAD"]).toString("utf8").trim();
 }
 
 function currentIndexIsClean(root: string): boolean {
@@ -219,7 +201,7 @@ export function stageBuiltPatch(
   baseCommit: string,
   built: BuiltPatch,
 ): void {
-  if (currentHead(root) !== baseCommit) {
+  if (headCommit(root) !== baseCommit) {
     throw new Error("HEAD changed after analysis; rerun split-commit");
   }
   assertCleanIndex(root);
@@ -229,7 +211,7 @@ export function stageBuiltPatch(
     input: built.patch,
   });
   gitBuffer(root, ["apply", "--cached", "--binary", "-"], { input: built.patch });
-  const actualTree = gitBuffer(root, ["write-tree"]).toString("utf8").trim();
+  const actualTree = gitText(root, ["write-tree"]);
   if (actualTree !== built.treeId) {
     // The command started from a clean index, so HEAD is the exact safe restore point.
     gitBuffer(root, ["read-tree", "HEAD"]);

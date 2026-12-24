@@ -1,74 +1,108 @@
 import path from "node:path";
+import { toPosixPath } from "../paths.js";
 import type { ConfirmedMove, WorkingTreeChange } from "../types.js";
 import {
   extractStaticModuleReferences,
   findPathSensitiveConstructs,
   isSourcePath,
   semanticFingerprint,
+  type StaticModuleReference,
 } from "../ts/astNormalizer.js";
 import { compareResolutions, displayTarget } from "../ts/moduleResolver.js";
 import type { ProjectContext } from "../ts/projectLoader.js";
 
-interface ProvisionalMove extends ConfirmedMove {
-  oldContent: string;
-  newContent: string;
-  oldMode: string;
-  newMode: string;
+/** One side of a possible move: a source file removed from or added to the tree. */
+interface Endpoint {
+  path: string;
+  content: string;
+  mode: string | undefined;
+  fingerprint: string;
 }
 
-function slash(filePath: string): string {
-  return filePath.split(path.sep).join("/");
+interface MoveCandidate {
+  /** Git's own rename record, or null when the pair was matched by content. */
+  sourceChange: WorkingTreeChange | null;
+  old: Endpoint;
+  new: Endpoint;
 }
 
-function sourceEndpoints(changes: WorkingTreeChange[]): {
-  deletions: WorkingTreeChange[];
-  additions: WorkingTreeChange[];
-  explicitRenames: WorkingTreeChange[];
-} {
-  return {
-    deletions: changes.filter(
-      (change) =>
-        change.status === "deleted" &&
-        Boolean(change.oldPath && isSourcePath(change.oldPath)),
-    ),
-    additions: changes.filter(
-      (change) =>
-        change.status === "added" &&
-        Boolean(change.newPath && isSourcePath(change.newPath)),
-    ),
-    explicitRenames: changes.filter(
-      (change) =>
-        change.status === "renamed" &&
-        Boolean(change.oldPath && change.newPath) &&
-        isSourcePath(change.oldPath!) &&
-        isSourcePath(change.newPath!),
-    ),
-  };
+interface ReferencedCandidate extends MoveCandidate {
+  references: { old: StaticModuleReference; new: StaticModuleReference }[];
 }
 
-function makeProvisional(
-  root: string,
-  sourceChange: WorkingTreeChange | null,
-  oldPath: string,
-  newPath: string,
-  oldContent: string,
-  newContent: string,
-  oldMode: string,
-  newMode: string,
-): ProvisionalMove {
-  return {
-    oldPath: slash(oldPath),
-    newPath: slash(newPath),
-    oldAbsolutePath: path.resolve(root, oldPath),
-    newAbsolutePath: path.resolve(root, newPath),
-    sourceChange,
-    oldContent,
-    newContent,
-    oldMode,
-    newMode,
-    reason: "",
-    details: [],
-  };
+function endpoint(
+  filePath: string | undefined,
+  content: string | undefined,
+  mode: string | undefined,
+): Endpoint | null {
+  if (!filePath || content === undefined || !isSourcePath(filePath)) return null;
+  const fingerprint = semanticFingerprint(filePath, content, "all");
+  return { path: filePath, content, mode, fingerprint };
+}
+
+function oldEndpoint(change: WorkingTreeChange): Endpoint | null {
+  return endpoint(change.oldPath, change.oldContent, change.oldMode);
+}
+
+function newEndpoint(change: WorkingTreeChange): Endpoint | null {
+  return endpoint(change.newPath, change.newContent, change.newMode);
+}
+
+function groupByFingerprint(endpoints: Endpoint[]): Map<string, Endpoint[]> {
+  const groups = new Map<string, Endpoint[]>();
+  for (const item of endpoints) {
+    groups.set(item.fingerprint, [...(groups.get(item.fingerprint) ?? []), item]);
+  }
+  return groups;
+}
+
+function structuralFailure(candidate: MoveCandidate): string | null {
+  const { old: before, new: after } = candidate;
+  if (before.mode === "120000" || after.mode === "120000") {
+    return "Symbolic-link moves are not certified as mechanical";
+  }
+  if (before.mode !== after.mode) return "File mode changed during the rename";
+  if (path.extname(before.path).toLowerCase() !== path.extname(after.path).toLowerCase()) {
+    return "Source extension changed during the rename";
+  }
+  if (before.fingerprint !== after.fingerprint) {
+    return "Git rename candidate was rejected because normalized AST or comments changed";
+  }
+  return null;
+}
+
+function hazardFailure({ old: before, new: after }: MoveCandidate): string | null {
+  const hazards = new Set([
+    ...findPathSensitiveConstructs(before.path, before.content),
+    ...findPathSensitiveConstructs(after.path, after.content),
+  ]);
+  return hazards.size > 0
+    ? `Path-sensitive construct prevents move proof: ${[...hazards].join(", ")}`
+    : null;
+}
+
+function pairReferences(
+  candidate: MoveCandidate,
+): ReferencedCandidate["references"] | string {
+  const before = extractStaticModuleReferences(candidate.old.path, candidate.old.content);
+  const after = extractStaticModuleReferences(candidate.new.path, candidate.new.content);
+  if (before.length !== after.length) return "Static module reference count changed";
+  const references = before.map((reference, index) => ({
+    old: reference,
+    new: after[index]!,
+  }));
+  for (const pair of references) {
+    if (
+      pair.old.kind !== pair.new.kind ||
+      pair.old.structuralKey !== pair.new.structuralKey
+    ) {
+      return "Import/export structure changed during the move";
+    }
+    if (pair.old.sideEffectOnly || pair.new.sideEffectOnly) {
+      return "Side-effect-only imports are not certified as mechanical";
+    }
+  }
+  return references;
 }
 
 export function detectRenames(
@@ -76,271 +110,108 @@ export function detectRenames(
   changes: WorkingTreeChange[],
   project: ProjectContext,
 ): { confirmed: ConfirmedMove[]; rejected: Map<WorkingTreeChange, string> } {
-  const { deletions, additions, explicitRenames } = sourceEndpoints(changes);
-  const provisional: ProvisionalMove[] = [];
   const rejected = new Map<WorkingTreeChange, string>();
+  const reject = (candidate: MoveCandidate, reason: string): void => {
+    if (candidate.sourceChange) rejected.set(candidate.sourceChange, reason);
+  };
 
-  for (const change of explicitRenames) {
-    if (
-      !change.oldPath ||
-      !change.newPath ||
-      change.oldContent === undefined ||
-      change.newContent === undefined ||
-      !change.oldMode ||
-      !change.newMode
-    ) {
+  const candidates: MoveCandidate[] = [];
+  const deletions: Endpoint[] = [];
+  const additions: Endpoint[] = [];
+  const renamedFrom: Endpoint[] = [];
+  const renamedTo: Endpoint[] = [];
+  for (const change of changes) {
+    if (change.status === "modified") continue;
+    const before = change.status === "added" ? null : oldEndpoint(change);
+    const after = change.status === "deleted" ? null : newEndpoint(change);
+    if (change.status === "deleted" && before) deletions.push(before);
+    if (change.status === "added" && after) additions.push(after);
+    if (change.status !== "renamed") continue;
+    if (!isSourcePath(change.oldPath!) || !isSourcePath(change.newPath!)) continue;
+    if (before) renamedFrom.push(before);
+    if (after) renamedTo.push(after);
+    if (before?.mode && after?.mode) {
+      candidates.push({ sourceChange: change, old: before, new: after });
+    } else {
       rejected.set(change, "Git reported a rename, but one side could not be read");
-      continue;
     }
-    provisional.push(
-      makeProvisional(
-        root,
-        change,
-        change.oldPath,
-        change.newPath,
-        change.oldContent,
-        change.newContent,
-        change.oldMode,
-        change.newMode,
-      ),
-    );
   }
 
-  const oldByFingerprint = new Map<string, WorkingTreeChange[]>();
-  const newByFingerprint = new Map<string, WorkingTreeChange[]>();
-  for (const change of deletions) {
-    if (!change.oldPath || change.oldContent === undefined) continue;
-    const fingerprint = semanticFingerprint(change.oldPath, change.oldContent, {
-      canonicalizeAllModuleSpecifiers: true,
-    });
-    oldByFingerprint.set(fingerprint, [...(oldByFingerprint.get(fingerprint) ?? []), change]);
-  }
-  for (const change of additions) {
-    if (!change.newPath || change.newContent === undefined) continue;
-    const fingerprint = semanticFingerprint(change.newPath, change.newContent, {
-      canonicalizeAllModuleSpecifiers: true,
-    });
-    newByFingerprint.set(fingerprint, [...(newByFingerprint.get(fingerprint) ?? []), change]);
-  }
-  for (const [fingerprint, oldMatches] of oldByFingerprint) {
-    const newMatches = newByFingerprint.get(fingerprint) ?? [];
+  const additionsByFingerprint = groupByFingerprint(additions);
+  for (const [fingerprint, oldMatches] of groupByFingerprint(deletions)) {
+    const newMatches = additionsByFingerprint.get(fingerprint) ?? [];
     if (oldMatches.length !== 1 || newMatches.length !== 1) continue;
-    const oldChange = oldMatches[0];
-    const newChange = newMatches[0];
-    if (
-      oldChange?.oldPath &&
-      newChange?.newPath &&
-      oldChange.oldContent !== undefined &&
-      newChange.newContent !== undefined &&
-      oldChange.oldMode &&
-      newChange.newMode
-    ) {
-      provisional.push(
-        makeProvisional(
-          root,
-          null,
-          oldChange.oldPath,
-          newChange.newPath,
-          oldChange.oldContent,
-          newChange.newContent,
-          oldChange.oldMode,
-          newChange.newMode,
-        ),
-      );
+    const before = oldMatches[0]!;
+    const after = newMatches[0]!;
+    if (before.mode && after.mode) {
+      candidates.push({ sourceChange: null, old: before, new: after });
     }
   }
-
-  const structurallyMatching = provisional.filter((move) => {
-    if (move.oldMode === "120000" || move.newMode === "120000") {
-      if (move.sourceChange) {
-        rejected.set(move.sourceChange, "Symbolic-link moves are not certified as mechanical");
-      }
-      return false;
-    }
-    if (move.oldMode !== move.newMode) {
-      if (move.sourceChange) {
-        rejected.set(move.sourceChange, "File mode changed during the rename");
-      }
-      return false;
-    }
-    if (
-      path.extname(move.oldPath).toLowerCase() !==
-      path.extname(move.newPath).toLowerCase()
-    ) {
-      if (move.sourceChange) {
-        rejected.set(move.sourceChange, "Source extension changed during the rename");
-      }
-      return false;
-    }
-    const oldFingerprint = semanticFingerprint(move.oldPath, move.oldContent, {
-      canonicalizeAllModuleSpecifiers: true,
-    });
-    const newFingerprint = semanticFingerprint(move.newPath, move.newContent, {
-      canonicalizeAllModuleSpecifiers: true,
-    });
-    if (oldFingerprint !== newFingerprint) {
-      if (move.sourceChange) {
-        rejected.set(
-          move.sourceChange,
-          "Git rename candidate was rejected because normalized AST or comments changed",
-        );
-      }
-      return false;
-    }
-    return true;
-  });
 
   // A Git rename hint does not prove identity when multiple changed files have
   // the same normalized content. Count every changed endpoint, even those Git
   // did not pair, and reject non-unique matches.
-  const oldFingerprintCounts = new Map<string, number>();
-  const newFingerprintCounts = new Map<string, number>();
-  for (const change of [...deletions, ...explicitRenames]) {
-    if (!change.oldPath || change.oldContent === undefined) continue;
-    const fingerprint = semanticFingerprint(change.oldPath, change.oldContent, {
-      canonicalizeAllModuleSpecifiers: true,
-    });
-    oldFingerprintCounts.set(fingerprint, (oldFingerprintCounts.get(fingerprint) ?? 0) + 1);
-  }
-  for (const change of [...additions, ...explicitRenames]) {
-    if (!change.newPath || change.newContent === undefined) continue;
-    const fingerprint = semanticFingerprint(change.newPath, change.newContent, {
-      canonicalizeAllModuleSpecifiers: true,
-    });
-    newFingerprintCounts.set(fingerprint, (newFingerprintCounts.get(fingerprint) ?? 0) + 1);
+  const allOld = groupByFingerprint([...deletions, ...renamedFrom]);
+  const allNew = groupByFingerprint([...additions, ...renamedTo]);
+  let active: ReferencedCandidate[] = [];
+  for (const candidate of candidates) {
+    const { fingerprint } = candidate.old;
+    const isUnique =
+      allOld.get(fingerprint)?.length === 1 && allNew.get(fingerprint)?.length === 1;
+    const failure =
+      structuralFailure(candidate) ??
+      (isUnique
+        ? hazardFailure(candidate)
+        : "Normalized content has multiple changed predecessors or successors");
+    const references = failure ?? pairReferences(candidate);
+    if (typeof references === "string") reject(candidate, references);
+    else active.push({ ...candidate, references });
   }
 
-  const uniqueCandidates = structurallyMatching.filter((move) => {
-    const fingerprint = semanticFingerprint(move.oldPath, move.oldContent, {
-      canonicalizeAllModuleSpecifiers: true,
-    });
-    const unique =
-      oldFingerprintCounts.get(fingerprint) === 1 &&
-      newFingerprintCounts.get(fingerprint) === 1;
-    if (!unique && move.sourceChange) {
-      rejected.set(
-        move.sourceChange,
-        "Normalized content has multiple changed predecessors or successors",
-      );
-    }
-    return unique;
+  const toMove = ({ old: before, new: after }: MoveCandidate): ConfirmedMove => ({
+    oldPath: toPosixPath(before.path),
+    newPath: toPosixPath(after.path),
+    oldAbsolutePath: path.resolve(root, before.path),
+    newAbsolutePath: path.resolve(root, after.path),
+    reason: "Normalized AST and comments are identical after module-path canonicalization",
+    details: [],
   });
-
-  interface ValidatingMove {
-    move: ProvisionalMove;
-    oldReferences: ReturnType<typeof extractStaticModuleReferences>;
-    newReferences: ReturnType<typeof extractStaticModuleReferences>;
-  }
-
-  const prevalidated: ValidatingMove[] = [];
-  for (const move of uniqueCandidates) {
-    const hazards = [
-      ...findPathSensitiveConstructs(move.oldPath, move.oldContent),
-      ...findPathSensitiveConstructs(move.newPath, move.newContent),
-    ];
-    if (hazards.length > 0) {
-      if (move.sourceChange) {
-        rejected.set(
-          move.sourceChange,
-          `Path-sensitive construct prevents move proof: ${[...new Set(hazards)].join(", ")}`,
-        );
-      }
-      continue;
-    }
-
-    const oldReferences = extractStaticModuleReferences(move.oldPath, move.oldContent);
-    const newReferences = extractStaticModuleReferences(move.newPath, move.newContent);
-    let failure: string | null = null;
-    if (oldReferences.length !== newReferences.length) {
-      failure = "Static module reference count changed";
-    } else if (!failure) {
-      for (let index = 0; index < oldReferences.length; index += 1) {
-        const oldReference = oldReferences[index]!;
-        const newReference = newReferences[index]!;
-        if (
-          oldReference.kind !== newReference.kind ||
-          oldReference.structuralKey !== newReference.structuralKey
-        ) {
-          failure = "Import/export structure changed during the move";
-          break;
-        }
-        if (oldReference.sideEffectOnly || newReference.sideEffectOnly) {
-          failure = "Side-effect-only imports are not certified as mechanical";
-          break;
-        }
-      }
-    }
-
-    if (failure) {
-      if (move.sourceChange) rejected.set(move.sourceChange, failure);
-      continue;
-    }
-    prevalidated.push({ move, oldReferences, newReferences });
-  }
 
   // Resolve dependency evidence to a fixed point. If candidate X only resolves
   // through candidate Y and Y is rejected, X is rejected on the next pass too.
-  let active = [...prevalidated];
-  let changed = true;
-  while (changed) {
-    changed = false;
-    const activeMoves = active.map(({ move }) => move);
-    const next: ValidatingMove[] = [];
-    for (const candidate of active) {
-      let failure: string | null = null;
-      for (let index = 0; index < candidate.oldReferences.length; index += 1) {
-        const oldReference = candidate.oldReferences[index]!;
-        const newReference = candidate.newReferences[index]!;
+  for (;;) {
+    const moves = active.map(toMove);
+    const confirmed: ConfirmedMove[] = [];
+    const next: ReferencedCandidate[] = [];
+    active.forEach((candidate, index) => {
+      const move = moves[index]!;
+      const details = [
+        "Every static import/export resolves to the same module identity across snapshots",
+      ];
+      for (const { old: before, new: after } of candidate.references) {
         const resolution = compareResolutions(
           project,
-          oldReference.specifier,
-          candidate.move.oldAbsolutePath,
-          newReference.specifier,
-          candidate.move.newAbsolutePath,
-          activeMoves,
+          before.specifier,
+          move.oldAbsolutePath,
+          after.specifier,
+          move.newAbsolutePath,
+          moves,
         );
         if (!resolution.equivalent) {
-          failure = `Module reference ${JSON.stringify(oldReference.specifier)} → ${JSON.stringify(newReference.specifier)} did not resolve to the same proven module identity`;
-          break;
+          reject(
+            candidate,
+            `Module reference ${JSON.stringify(before.specifier)} → ${JSON.stringify(after.specifier)} did not resolve to the same proven module identity`,
+          );
+          return;
         }
+        details.push(
+          `${before.specifier} (${displayTarget(root, resolution.oldTarget)}) → ${after.specifier} (${displayTarget(root, resolution.newTarget)})`,
+        );
       }
-      if (failure) {
-        changed = true;
-        if (candidate.move.sourceChange) rejected.set(candidate.move.sourceChange, failure);
-      } else {
-        next.push(candidate);
-      }
-    }
+      next.push(candidate);
+      confirmed.push({ ...move, details });
+    });
+    if (next.length === active.length) return { confirmed, rejected };
     active = next;
   }
-
-  const activeMoves = active.map(({ move }) => move);
-  const confirmed: ConfirmedMove[] = active.map((candidate) => {
-    const resolutionDetails = candidate.oldReferences.map((oldReference, index) => {
-      const newReference = candidate.newReferences[index]!;
-      const resolution = compareResolutions(
-        project,
-        oldReference.specifier,
-        candidate.move.oldAbsolutePath,
-        newReference.specifier,
-        candidate.move.newAbsolutePath,
-        activeMoves,
-      );
-      return `${oldReference.specifier} (${displayTarget(root, resolution.oldTarget)}) → ${newReference.specifier} (${displayTarget(root, resolution.newTarget)})`;
-    });
-    return {
-      oldPath: candidate.move.oldPath,
-      newPath: candidate.move.newPath,
-      oldAbsolutePath: candidate.move.oldAbsolutePath,
-      newAbsolutePath: candidate.move.newAbsolutePath,
-      sourceChange: candidate.move.sourceChange,
-      reason: "Normalized AST and comments are identical after module-path canonicalization",
-      details: [
-        "Every static import/export resolves to the same module identity across snapshots",
-        ...resolutionDetails,
-      ],
-    };
-  });
-
-  return { confirmed, rejected };
 }

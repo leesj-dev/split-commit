@@ -62,95 +62,75 @@ Safety:
   without --review, ambiguous changes are included in A`;
 }
 
+const COMMANDS = ["report", "split", "stage-a", "stage-b", "apply"] as const;
+const REVIEW_PROVIDERS = ["codex", "claude", "command", "file"] as const;
+
+type ValueOption =
+  | "outputDirectory"
+  | "model"
+  | "effort"
+  | "adapter"
+  | "file"
+  | "cwd";
+
+const VALUE_OPTIONS = new Map<string, { key: ValueOption; requirement: string }>([
+  ["--model", { key: "model", requirement: "a model name" }],
+  ["--effort", { key: "effort", requirement: "a level" }],
+  ["--command", { key: "adapter", requirement: "an executable path" }],
+  ["--file", { key: "file", requirement: "a path" }],
+  ["--output-dir", { key: "outputDirectory", requirement: "a path" }],
+  ["--cwd", { key: "cwd", requirement: "a path" }],
+]);
+
 function parseArguments(argv: string[]): ParsedArguments {
-  const commandValue = argv[0];
-  const command = ["report", "split", "stage-a", "stage-b", "apply"].includes(
-    commandValue ?? "",
-  )
-    ? (commandValue as ParsedArguments["command"])
-    : "help";
-  let cwd = process.cwd();
-  let verbose = false;
-  let json = false;
-  let dryRun = false;
-  let outputDirectory: string | undefined;
-  let review: AmbiguousReviewerProvider | undefined;
-  let model: string | undefined;
-  let effort: string | undefined;
-  let adapter: string | undefined;
-  let file: string | undefined;
-  const commitMessages: string[] = [];
+  const args: ParsedArguments = {
+    command: COMMANDS.find((command) => command === argv[0]) ?? "help",
+    cwd: process.cwd(),
+    verbose: false,
+    json: false,
+    dryRun: false,
+    commitMessages: [],
+  };
   for (let index = 1; index < argv.length; index += 1) {
-    const argument = argv[index];
-    if (argument === "--" && command === "apply") {
-      commitMessages.push(...argv.slice(index + 1));
+    const argument = argv[index]!;
+    const valueOption = VALUE_OPTIONS.get(argument);
+    if (argument === "--" && args.command === "apply") {
+      args.commitMessages.push(...argv.slice(index + 1));
       break;
-    } else if (argument === "--verbose" || argument === "-v") verbose = true;
-    else if (argument === "--json") json = true;
-    else if (argument === "--dry-run") dryRun = true;
+    } else if (argument === "--verbose" || argument === "-v") args.verbose = true;
+    else if (argument === "--json") args.json = true;
+    else if (argument === "--dry-run") args.dryRun = true;
     else if (argument === "--review") {
-      const value = argv[index + 1];
-      if (
-        value !== "codex" &&
-        value !== "claude" &&
-        value !== "command" &&
-        value !== "file"
-      ) {
+      index += 1;
+      const provider = REVIEW_PROVIDERS.find((value) => value === argv[index]);
+      if (!provider) {
         throw new Error("--review requires codex, claude, command, or file");
       }
-      review = value;
+      args.review = provider;
+    } else if (valueOption) {
       index += 1;
-    } else if (argument === "--model") {
-      const value = argv[index + 1];
-      if (!value) throw new Error("--model requires a model name");
-      model = value;
-      index += 1;
-    } else if (argument === "--effort") {
-      const value = argv[index + 1];
-      if (!value) throw new Error("--effort requires a level");
-      effort = value;
-      index += 1;
-    } else if (argument === "--command") {
-      const value = argv[index + 1];
-      if (!value) throw new Error("--command requires an executable path");
-      adapter = value;
-      index += 1;
-    } else if (argument === "--file") {
-      const value = argv[index + 1];
-      if (!value) throw new Error("--file requires a path");
-      file = value;
-      index += 1;
-    } else if (argument === "--output-dir") {
-      const value = argv[index + 1];
-      if (!value) throw new Error("--output-dir requires a path");
-      outputDirectory = value;
-      index += 1;
-    } else if (argument === "--cwd") {
-      const value = argv[index + 1];
-      if (!value) throw new Error("--cwd requires a path");
-      cwd = value;
-      index += 1;
+      const value = argv[index];
+      if (!value) throw new Error(`${argument} requires ${valueOption.requirement}`);
+      args[valueOption.key] = value;
     } else if (argument === "--help" || argument === "-h") {
-      return {
-        command: "help",
-        cwd,
-        verbose,
-        json,
-        dryRun,
-        commitMessages,
-        ...(outputDirectory ? { outputDirectory } : {}),
-        ...(review ? { review } : {}),
-        ...(model ? { model } : {}),
-        ...(effort ? { effort } : {}),
-        ...(adapter ? { adapter } : {}),
-        ...(file ? { file } : {}),
-      };
-    } else if (command === "apply") {
-      commitMessages.push(argument!);
+      return { ...args, command: "help" };
+    } else if (args.command === "apply") {
+      args.commitMessages.push(argument);
     } else {
       throw new Error(`Unknown argument: ${argument}`);
     }
   }
+  validateReviewArguments(args);
+  return args;
+}
+
+function validateReviewArguments({
+  review,
+  model,
+  effort,
+  adapter,
+  file,
+}: ParsedArguments): void {
   if ((model || effort) && !review) {
     throw new Error("--model and --effort require --review");
   }
@@ -171,20 +151,6 @@ function parseArguments(argv: string[]): ParsedArguments {
   if (review === "file" && !file) {
     throw new Error("--file is required with --review file");
   }
-  return {
-    command,
-    cwd,
-    verbose,
-    json,
-    dryRun,
-    commitMessages,
-    ...(outputDirectory ? { outputDirectory } : {}),
-    ...(review ? { review } : {}),
-    ...(model ? { model } : {}),
-    ...(effort ? { effort } : {}),
-    ...(adapter ? { adapter } : {}),
-    ...(file ? { file } : {}),
-  };
 }
 
 function reviewOptions(args: ParsedArguments): AmbiguousReviewerOptions | undefined {
@@ -217,88 +183,77 @@ function serializablePlan(plan: ReturnType<typeof buildSplitPlan>): object {
   };
 }
 
+/** Prints the JSON form with --json, the text form otherwise. */
+function print(json: boolean, value: () => object, text: () => string): void {
+  process.stdout.write(`${json ? JSON.stringify(value(), null, 2) : text()}\n`);
+}
+
+function progress(message: string): void {
+  if (process.stderr.isTTY) process.stderr.write(`split-commit: ${message}\n`);
+}
+
 function main(): void {
   const args = parseArguments(process.argv.slice(2));
-  if (args.command === "help") {
+  const { command, json, verbose } = args;
+  if (command === "help") {
     process.stdout.write(`${usage()}\n`);
     return;
   }
-  if (args.outputDirectory && args.command !== "split") {
+  if (args.outputDirectory && command !== "split") {
     throw new Error("--output-dir is only valid with the split command");
   }
-  if (args.command === "report") {
-    const reviewer = reviewOptions(args);
+  const reviewer = reviewOptions(args);
+  if (command === "report") {
     const report = reviewer
       ? buildSplitPlan(args.cwd, { reviewer }).report
       : analyzeRepository(args.cwd);
-    if (args.json) {
-      process.stdout.write(`${JSON.stringify(serializableReport(report), null, 2)}\n`);
-    }
-    else process.stdout.write(`${formatReport(report, args.verbose)}\n`);
+    print(json, () => serializableReport(report), () => formatReport(report, verbose));
     return;
   }
 
-  const reviewer = reviewOptions(args);
-  if (process.stderr.isTTY) {
-    process.stderr.write("split-commit: building split plan...\n");
-  }
-  const plan = buildSplitPlan(args.cwd, {
-    ...(reviewer ? { reviewer } : {}),
-  });
-  if (process.stderr.isTTY) {
-    process.stderr.write("split-commit: split plan ready.\n");
-  }
-  if (args.dryRun) {
-    if (args.command === "apply") {
+  progress("building split plan...");
+  const plan = buildSplitPlan(args.cwd, reviewer ? { reviewer } : {});
+  progress("split plan ready.");
+
+  if (command === "apply") {
+    if (args.dryRun) {
       const messages = resolveCommitMessages(args.commitMessages);
-      if (args.json) {
-        process.stdout.write(
-          `${JSON.stringify({ ...serializablePlan(plan), commitMessages: messages }, null, 2)}\n`,
-        );
-      } else {
-        process.stdout.write(`${formatApplyDryRun(plan, messages, args.verbose)}\n`);
-      }
-    } else if (args.json) {
-      process.stdout.write(`${JSON.stringify(serializablePlan(plan), null, 2)}\n`);
-    } else {
-      process.stdout.write(`${formatDryRun(plan, args.verbose)}\n`);
-    }
-    return;
-  }
-
-  if (args.command === "split") {
-    const written = writeSplitArtifacts(plan, args.outputDirectory);
-    if (args.json) {
-      process.stdout.write(
-        `${JSON.stringify({ ...serializablePlan(plan), artifacts: written }, null, 2)}\n`,
+      print(
+        json,
+        () => ({ ...serializablePlan(plan), commitMessages: messages }),
+        () => formatApplyDryRun(plan, messages, verbose),
       );
-    } else {
-      process.stdout.write(
-        `${formatWrittenPlan(plan, written.outputDirectory, args.verbose)}\n`,
-      );
+      return;
     }
-    return;
-  }
-
-  if (args.command === "apply") {
     const result = applySplit(plan, args.commitMessages);
-    if (args.json) process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
-    else process.stdout.write(`${formatApplyResult(result)}\n`);
+    print(json, () => result, () => formatApplyResult(result));
     return;
   }
 
-  const part = args.command === "stage-a" ? "a" : "b";
-  stageSplitPart(plan, part);
-  if (args.json) {
-    process.stdout.write(
-      `${JSON.stringify({ staged: part.toUpperCase(), patch: plan[part].metadata }, null, 2)}\n`,
-    );
-  } else {
-    process.stdout.write(`${formatReport(plan.report, args.verbose)}\n`);
-    process.stdout.write(
-      `\nStaged commit ${part.toUpperCase()}: ${plan[part].metadata.files} files. Working tree was preserved.\n`,
-    );
+  if (args.dryRun) {
+    print(json, () => serializablePlan(plan), () => formatDryRun(plan, verbose));
+    return;
   }
+
+  if (command === "split") {
+    const written = writeSplitArtifacts(plan, args.outputDirectory);
+    print(
+      json,
+      () => ({ ...serializablePlan(plan), artifacts: written }),
+      () => formatWrittenPlan(plan, written.outputDirectory, verbose),
+    );
+    return;
+  }
+
+  const part = command === "stage-a" ? "a" : "b";
+  stageSplitPart(plan, part);
+  const { metadata } = plan[part];
+  print(
+    json,
+    () => ({ staged: part.toUpperCase(), patch: metadata }),
+    () =>
+      `${formatReport(plan.report, verbose)}\n\nStaged commit ${part.toUpperCase()}: ${metadata.files} files. Working tree was preserved.`,
+  );
 }
 
 try {

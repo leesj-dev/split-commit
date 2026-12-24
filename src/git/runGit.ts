@@ -1,5 +1,13 @@
 import { execFileSync } from "node:child_process";
 
+export function commandErrorMessage(error: unknown): string {
+  const message =
+    error && typeof error === "object" && "stderr" in error
+      ? String(error.stderr)
+      : String(error);
+  return message.trim();
+}
+
 export function runGit(cwd: string, args: string[]): string {
   try {
     return execFileSync("git", args, {
@@ -9,11 +17,7 @@ export function runGit(cwd: string, args: string[]): string {
       stdio: ["ignore", "pipe", "pipe"],
     });
   } catch (error) {
-    const stderr =
-      error && typeof error === "object" && "stderr" in error
-        ? String(error.stderr)
-        : String(error);
-    throw new Error(`git ${args.join(" ")} failed: ${stderr.trim()}`);
+    throw new Error(`git ${args.join(" ")} failed: ${commandErrorMessage(error)}`);
   }
 }
 
@@ -23,4 +27,12 @@ export function tryGit(cwd: string, args: string[]): string | null {
   } catch {
     return null;
   }
+}
+
+export function headCommit(root: string): string {
+  return runGit(root, ["rev-parse", "HEAD"]).trim();
+}
+
+export function headTree(root: string): string {
+  return runGit(root, ["rev-parse", "HEAD^{tree}"]).trim();
 }

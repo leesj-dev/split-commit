@@ -1,4 +1,4 @@
-import { runGit } from "../git/runGit.js";
+import { headCommit, headTree, runGit } from "../git/runGit.js";
 import { assertCleanIndex } from "../git/temporaryIndex.js";
 import { buildSplitPlan } from "./buildSplitPlan.js";
 import { stageSplitPart } from "./stageSplitPart.js";
@@ -36,14 +36,6 @@ export function resolveCommitMessages(messages: string[]): ResolvedCommitMessage
     a: messages[0] ?? DEFAULT_COMMIT_MESSAGE_A,
     b: messages[1] ?? DEFAULT_COMMIT_MESSAGE_B,
   };
-}
-
-function headCommit(root: string): string {
-  return runGit(root, ["rev-parse", "HEAD"]).trim();
-}
-
-function headTree(root: string): string {
-  return runGit(root, ["rev-parse", "HEAD^{tree}"]).trim();
 }
 
 function commit(root: string, message: string): string {

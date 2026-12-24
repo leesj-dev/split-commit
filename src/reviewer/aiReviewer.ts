@@ -8,12 +8,13 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { runGit } from "../git/runGit.js";
+import { commandErrorMessage, headCommit, runGit } from "../git/runGit.js";
 import type {
   AmbiguousReviewDecision,
   AmbiguousReviewResult,
   AnalysisReport,
   Classification,
+  ReviewDestination,
 } from "../types.js";
 
 export type AmbiguousReviewerProvider =
@@ -46,10 +47,6 @@ interface ReviewRequest {
   candidates: ReviewCandidate[];
   diff: string;
   outputSchema: object;
-}
-
-interface RawReviewResponse {
-  decisions: AmbiguousReviewDecision[];
 }
 
 export function ambiguousClassificationId(
@@ -122,7 +119,7 @@ function createRequest(report: AnalysisReport): ReviewRequest {
   return {
     schemaVersion: 1,
     repository: report.root,
-    baseCommit: runGit(report.root, ["rev-parse", "HEAD"]).trim(),
+    baseCommit: headCommit(report.root),
     candidates,
     diff,
     outputSchema: outputSchema(candidates.map((candidate) => candidate.classificationId)),
@@ -166,6 +163,23 @@ function unwrapResponse(value: unknown): unknown {
   return value;
 }
 
+function runReviewerProcess(
+  executable: string,
+  args: string[],
+  input: string,
+  cwd: string,
+  stdout: "pipe" | "ignore" = "pipe",
+): string {
+  return execFileSync(executable, args, {
+    cwd,
+    input,
+    encoding: "utf8",
+    maxBuffer: 16 * 1024 * 1024,
+    timeout: 10 * 60 * 1000,
+    stdio: ["pipe", stdout, "pipe"],
+  });
+}
+
 function runCodex(
   request: ReviewRequest,
   model?: string,
@@ -195,21 +209,16 @@ function runCodex(
     if (model) args.push("--model", model);
     if (effort) args.push("--config", `model_reasoning_effort=${JSON.stringify(effort)}`);
     args.push("-");
-    execFileSync("codex", args, {
-      cwd: request.repository,
-      input: reviewPrompt(request),
-      encoding: "utf8",
-      maxBuffer: 16 * 1024 * 1024,
-      timeout: 10 * 60 * 1000,
-      stdio: ["pipe", "ignore", "pipe"],
-    });
+    runReviewerProcess(
+      "codex",
+      args,
+      reviewPrompt(request),
+      request.repository,
+      "ignore",
+    );
     return parseJson(readFileSync(outputPath, "utf8"), "codex");
   } catch (error) {
-    const stderr =
-      error && typeof error === "object" && "stderr" in error
-        ? String(error.stderr)
-        : String(error);
-    throw new Error(`codex ambiguous review failed: ${stderr.trim()}`);
+    throw new Error(`codex ambiguous review failed: ${commandErrorMessage(error)}`);
   } finally {
     rmSync(temporaryDirectory, { recursive: true, force: true });
   }
@@ -238,21 +247,15 @@ function runClaude(
   if (model) args.push("--model", model);
   if (effort) args.push("--effort", effort);
   try {
-    const output = execFileSync("claude", args, {
-      cwd: request.repository,
-      input: reviewPrompt(request),
-      encoding: "utf8",
-      maxBuffer: 16 * 1024 * 1024,
-      timeout: 10 * 60 * 1000,
-      stdio: ["pipe", "pipe", "pipe"],
-    });
+    const output = runReviewerProcess(
+      "claude",
+      args,
+      reviewPrompt(request),
+      request.repository,
+    );
     return unwrapResponse(parseJson(output, "claude"));
   } catch (error) {
-    const stderr =
-      error && typeof error === "object" && "stderr" in error
-        ? String(error.stderr)
-        : String(error);
-    throw new Error(`claude ambiguous review failed: ${stderr.trim()}`);
+    throw new Error(`claude ambiguous review failed: ${commandErrorMessage(error)}`);
   }
 }
 
@@ -275,28 +278,22 @@ function runCustomCommand(request: ReviewRequest, command?: string): unknown {
     throw new Error("--command is required with --review command");
   }
   try {
-    const output = execFileSync(command, [], {
-      cwd: request.repository,
-      input: `${JSON.stringify(request)}\n`,
-      encoding: "utf8",
-      maxBuffer: 16 * 1024 * 1024,
-      timeout: 10 * 60 * 1000,
-      stdio: ["pipe", "pipe", "pipe"],
-    });
+    const output = runReviewerProcess(
+      command,
+      [],
+      `${JSON.stringify(request)}\n`,
+      request.repository,
+    );
     return unwrapResponse(parseJson(output, command));
   } catch (error) {
-    const stderr =
-      error && typeof error === "object" && "stderr" in error
-        ? String(error.stderr)
-        : String(error);
-    throw new Error(`custom ambiguous review failed: ${stderr.trim()}`);
+    throw new Error(`custom ambiguous review failed: ${commandErrorMessage(error)}`);
   }
 }
 
 function validateResponse(
   value: unknown,
   request: ReviewRequest,
-): RawReviewResponse {
+): AmbiguousReviewDecision[] {
   if (!value || typeof value !== "object") {
     throw new Error("AI reviewer response must be an object");
   }
@@ -344,7 +341,7 @@ function validateResponse(
     const missing = [...expected].filter((id) => !seen.has(id));
     throw new Error(`AI reviewer omitted classifications: ${missing.join(", ")}`);
   }
-  return { decisions: validated };
+  return validated;
 }
 
 export function reviewAmbiguous(
@@ -361,7 +358,7 @@ export function reviewAmbiguous(
         : options.provider === "command"
           ? runCustomCommand(request, options.command)
           : runReviewFile(request, options.file);
-  const response = validateResponse(raw, request);
+  const decisions = validateResponse(raw, request);
   return {
     provider:
       options.provider === "command"
@@ -372,7 +369,7 @@ export function reviewAmbiguous(
     ...(options.model ? { model: options.model } : {}),
     ...(options.effort ? { effort: options.effort } : {}),
     reviewedAt: new Date().toISOString(),
-    decisions: response.decisions,
+    decisions,
   };
 }
 
@@ -405,15 +402,20 @@ export function selectReviewDecisions(
   return { ...review, decisions };
 }
 
+export function reviewDecisionFor(
+  classification: Classification,
+  review?: AmbiguousReviewResult,
+): AmbiguousReviewDecision | undefined {
+  if (!review) return undefined;
+  const classificationId = ambiguousClassificationId(classification);
+  return review.decisions.find(
+    (decision) => decision.classificationId === classificationId,
+  );
+}
+
 export function reviewedDestination(
   classification: Classification,
   review?: AmbiguousReviewResult,
-): "A" | "B" {
-  if (!review) return "A";
-  return (
-    review.decisions.find(
-      (decision) =>
-        decision.classificationId === ambiguousClassificationId(classification),
-    )?.destination ?? "A"
-  );
+): ReviewDestination {
+  return reviewDecisionFor(classification, review)?.destination ?? "A";
 }

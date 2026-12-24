@@ -1,12 +1,7 @@
 import { createHash } from "node:crypto";
-import path from "node:path";
 import { analyzeRepositoryDetailed } from "../classifier/classify.js";
-import {
-  hasAnyAstChange,
-  hasBehavioralRemainder,
-  type ModuleSpecifierEdit,
-} from "../classifier/importPathUpdate.js";
-import { runGit } from "../git/runGit.js";
+import type { ModuleSpecifierEdit } from "../classifier/importPathUpdate.js";
+import { headCommit, headTree } from "../git/runGit.js";
 import {
   reviewAmbiguous,
   reviewedDestination,
@@ -18,7 +13,7 @@ import {
   readWorkingTreeEntry,
   type IndexOperation,
 } from "../git/temporaryIndex.js";
-import { isSourcePath } from "../ts/astNormalizer.js";
+import { toPosixPath } from "../paths.js";
 import type {
   AmbiguousReviewResult,
   WorkingTreeChange,
@@ -99,14 +94,13 @@ export function buildSplitPlan(
   cwd = process.cwd(),
   options: BuildSplitPlanOptions = {},
 ): SplitPlan {
-  const analysis = analyzeRepositoryDetailed(cwd);
   const {
     root,
     changes,
-    moves,
+    movedChanges,
     moduleAnalyses,
     report: deterministicReport,
-  } = analysis;
+  } = analyzeRepositoryDetailed(cwd);
   const aiReview = options.reuseReview
     ? selectReviewDecisions(deterministicReport, options.reuseReview)
     : options.reviewer
@@ -117,73 +111,36 @@ export function buildSplitPlan(
     : deterministicReport;
   const operationsA: IndexOperation[] = [];
   const finalOperations: IndexOperation[] = [];
-  const consumedOldPaths = new Set(moves.map((move) => move.oldPath));
-  const consumedNewPaths = new Set(moves.map((move) => move.newPath));
 
   for (const change of changes) {
     finalOperations.push(...wholeWorkingTreeChange(root, change));
   }
 
   for (const change of changes) {
-    const oldPath = change.oldPath?.split(path.sep).join("/");
-    const newPath = change.newPath?.split(path.sep).join("/");
-    if (
-      (oldPath ? consumedOldPaths.has(oldPath) : false) ||
-      (newPath ? consumedNewPaths.has(newPath) : false)
-    ) {
-      continue;
-    }
+    if (movedChanges.has(change)) continue;
 
-    const candidatePath = change.newPath ?? change.oldPath;
     const moduleAnalysis = moduleAnalyses.get(change);
-    if (
-      candidatePath &&
-      isSourcePath(candidatePath) &&
-      change.status === "modified" &&
-      change.oldContent !== undefined &&
-      change.newContent !== undefined &&
-      moduleAnalysis
-    ) {
-      const hasRemainder = hasBehavioralRemainder(
-        candidatePath,
-        change.oldContent,
-        change.newContent,
-        moduleAnalysis,
-      );
-      const formattingOnly =
-        moduleAnalysis.mechanical.length === 0 &&
-        moduleAnalysis.ambiguous.length === 0 &&
-        !hasAnyAstChange(candidatePath, change.oldContent, change.newContent);
-      const ambiguousBelongsToA = moduleAnalysis.ambiguous.some(
-        (classification) => reviewedDestination(classification, aiReview) === "A",
-      );
-      const formattingClassification = formattingOnly
-        ? report.ambiguous.find(
-            (classification) =>
-              classification.kind === "unsupported-formatting" &&
-              classification.path === candidatePath.split(path.sep).join("/"),
-          )
-        : undefined;
-      const formattingBelongsToA = formattingClassification
-        ? reviewedDestination(formattingClassification, aiReview) === "A"
-        : formattingOnly;
+    if (moduleAnalysis && change.newPath && change.newContent !== undefined) {
+      const displayPath = toPosixPath(change.newPath);
       const belongsToA =
-        hasRemainder || ambiguousBelongsToA || formattingBelongsToA;
+        moduleAnalysis.hasBehavioralRemainder ||
+        report.ambiguous.some(
+          (classification) =>
+            classification.path === displayPath &&
+            reviewedDestination(classification, aiReview) === "A",
+        );
 
       if (belongsToA) {
-        const reviewedMechanicalEdits = moduleAnalysis.ambiguousEdits
-          .filter(
-            ({ classification }) =>
-              reviewedDestination(classification, aiReview) === "B",
-          )
-          .map(({ classification: _classification, ...edit }) => edit);
         operationsA.push({
           kind: "set",
-          path: candidatePath,
+          path: change.newPath,
           mode: change.newMode ?? change.oldMode ?? "100644",
           content: aContent(change.newContent, [
             ...moduleAnalysis.mechanicalEdits,
-            ...reviewedMechanicalEdits,
+            ...moduleAnalysis.ambiguousEdits.filter(
+              ({ classification }) =>
+                reviewedDestination(classification, aiReview) === "B",
+            ),
           ]),
         });
       }
@@ -193,8 +150,8 @@ export function buildSplitPlan(
     operationsA.push(...wholeWorkingTreeChange(root, change));
   }
 
-  const baseCommit = runGit(root, ["rev-parse", "HEAD"]).trim();
-  const baseTreeId = runGit(root, ["rev-parse", `${baseCommit}^{tree}`]).trim();
+  const baseCommit = headCommit(root);
+  const baseTreeId = headTree(root);
   const { a: builtA, b: builtB } = buildSequentialPatches(
     root,
     operationsA,

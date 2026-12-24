@@ -1,4 +1,4 @@
-import { ambiguousClassificationId } from "../reviewer/aiReviewer.js";
+import { reviewDecisionFor, reviewedDestination } from "../reviewer/aiReviewer.js";
 import type { AnalysisReport, Classification } from "../types.js";
 import type { SplitPlan } from "../planner/types.js";
 import type {
@@ -28,10 +28,7 @@ function section(
   const output = [`${title}: ${items.length}`];
   if (!verbose) return [...output, ...counts(items)];
   for (const item of items) {
-    const decision = report?.aiReview?.decisions.find(
-      (candidate) =>
-        candidate.classificationId === ambiguousClassificationId(item),
-    );
+    const decision = reviewDecisionFor(item, report?.aiReview);
     output.push(
       `  ${label(item)}${decision ? ` -> ${decision.destination} by AI (${decision.confidence})` : ""}`,
     );
@@ -43,19 +40,10 @@ function section(
 }
 
 function destinations(report: AnalysisReport): { a: number; b: number } {
-  if (!report.aiReview) return { a: report.ambiguous.length, b: 0 };
-  let a = 0;
-  let b = 0;
-  for (const classification of report.ambiguous) {
-    const destination = report.aiReview.decisions.find(
-      (decision) =>
-        decision.classificationId ===
-        ambiguousClassificationId(classification),
-    )?.destination;
-    if (destination === "B") b += 1;
-    else a += 1;
-  }
-  return { a, b };
+  const b = report.ambiguous.filter(
+    (classification) => reviewedDestination(classification, report.aiReview) === "B",
+  ).length;
+  return { a: report.ambiguous.length - b, b };
 }
 
 export function formatReport(report: AnalysisReport, verbose = false): string {

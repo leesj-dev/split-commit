@@ -1,4 +1,3 @@
-import path from "node:path";
 import type {
   AnalysisReport,
   Classification,
@@ -7,21 +6,17 @@ import type {
 } from "../types.js";
 import { collectChanges } from "../git/collectChanges.js";
 import { detectRenames } from "../git/detectRenames.js";
+import { toPosixPath } from "../paths.js";
 import { isSourcePath } from "../ts/astNormalizer.js";
-import { loadProject, type ProjectContext } from "../ts/projectLoader.js";
+import { loadProject } from "../ts/projectLoader.js";
 import { classifyFileMove } from "./fileMove.js";
-import {
-  analyzeModuleUpdates,
-  hasAnyAstChange,
-  hasBehavioralRemainder,
-  type ModuleUpdateAnalysis,
-} from "./importPathUpdate.js";
+import { analyzeModuleUpdates, type ModuleUpdateAnalysis } from "./importPathUpdate.js";
 
 function displayPath(change: WorkingTreeChange): string {
   if (change.status === "renamed") {
     return `${change.oldPath} → ${change.newPath}`;
   }
-  return (change.newPath ?? change.oldPath ?? "unknown").split(path.sep).join("/");
+  return toPosixPath(change.newPath ?? change.oldPath ?? "unknown");
 }
 
 function behavioral(
@@ -40,12 +35,26 @@ function behavioral(
   };
 }
 
+function changesInMoves(
+  changes: WorkingTreeChange[],
+  moves: ConfirmedMove[],
+): Set<WorkingTreeChange> {
+  const oldPaths = new Set(moves.map((move) => move.oldPath));
+  const newPaths = new Set(moves.map((move) => move.newPath));
+  return new Set(
+    changes.filter(
+      ({ oldPath, newPath }) =>
+        (oldPath !== undefined && oldPaths.has(toPosixPath(oldPath))) ||
+        (newPath !== undefined && newPaths.has(toPosixPath(newPath))),
+    ),
+  );
+}
+
 export interface DetailedAnalysis {
   root: string;
   changes: WorkingTreeChange[];
-  project: ProjectContext;
-  moves: ConfirmedMove[];
-  rejectedMoves: Map<WorkingTreeChange, string>;
+  /** Changes that are an endpoint of a proven file move. */
+  movedChanges: Set<WorkingTreeChange>;
   moduleAnalyses: Map<WorkingTreeChange, ModuleUpdateAnalysis>;
   report: AnalysisReport;
 }
@@ -59,16 +68,10 @@ export function analyzeRepositoryDetailed(cwd = process.cwd()): DetailedAnalysis
   const ambiguous: Classification[] = [];
   const moduleAnalyses = new Map<WorkingTreeChange, ModuleUpdateAnalysis>();
 
-  const consumedOldPaths = new Set(moves.map((move) => move.oldPath));
-  const consumedNewPaths = new Set(moves.map((move) => move.newPath));
+  const movedChanges = changesInMoves(changes, moves);
 
   for (const change of changes) {
-    const oldPath = change.oldPath?.split(path.sep).join("/");
-    const newPath = change.newPath?.split(path.sep).join("/");
-    const isConsumedMove =
-      (oldPath ? consumedOldPaths.has(oldPath) : false) ||
-      (newPath ? consumedNewPaths.has(newPath) : false);
-    if (isConsumedMove) continue;
+    if (movedChanges.has(change)) continue;
 
     const candidatePath = change.newPath ?? change.oldPath;
     if (!candidatePath || !isSourcePath(candidatePath)) {
@@ -87,19 +90,19 @@ export function analyzeRepositoryDetailed(cwd = process.cwd()): DetailedAnalysis
       change.oldContent !== undefined &&
       change.newContent !== undefined
     ) {
-      const moduleAnalysis = analyzeModuleUpdates(root, change, project, moves);
+      const moduleAnalysis = analyzeModuleUpdates(
+        root,
+        candidatePath,
+        change.oldContent,
+        change.newContent,
+        project,
+        moves,
+      );
       moduleAnalyses.set(change, moduleAnalysis);
       mechanical.push(...moduleAnalysis.mechanical);
       ambiguous.push(...moduleAnalysis.ambiguous);
 
-      if (
-        hasBehavioralRemainder(
-          candidatePath,
-          change.oldContent,
-          change.newContent,
-          moduleAnalysis,
-        )
-      ) {
+      if (moduleAnalysis.hasBehavioralRemainder) {
         behavioralChanges.push(
           behavioral(
             change,
@@ -113,8 +116,7 @@ export function analyzeRepositoryDetailed(cwd = process.cwd()): DetailedAnalysis
         );
       } else if (
         moduleAnalysis.mechanical.length === 0 &&
-        moduleAnalysis.ambiguous.length === 0 &&
-        !hasAnyAstChange(candidatePath, change.oldContent, change.newContent)
+        moduleAnalysis.ambiguous.length === 0
       ) {
         ambiguous.push({
           side: "ambiguous",
@@ -151,9 +153,7 @@ export function analyzeRepositoryDetailed(cwd = process.cwd()): DetailedAnalysis
   return {
     root,
     changes,
-    project,
-    moves,
-    rejectedMoves: rejected,
+    movedChanges,
     moduleAnalyses,
     report: { root, mechanical, behavioral: behavioralChanges, ambiguous },
   };

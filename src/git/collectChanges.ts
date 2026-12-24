@@ -1,4 +1,10 @@
-import { existsSync, lstatSync, readFileSync, readlinkSync } from "node:fs";
+import {
+  existsSync,
+  lstatSync,
+  readFileSync,
+  readlinkSync,
+  type Stats,
+} from "node:fs";
 import path from "node:path";
 import type { WorkingTreeChange } from "../types.js";
 import { runGit, tryGit } from "./runGit.js";
@@ -49,6 +55,10 @@ function readHeadMode(root: string, filePath: string): string | undefined {
   return output ? output.split(/\s+/, 1)[0] : undefined;
 }
 
+export function regularFileMode(stat: Stats): string {
+  return stat.mode & 0o111 ? "100755" : "100644";
+}
+
 function readWorkingFile(root: string, filePath: string): string | undefined {
   const absolutePath = path.join(root, filePath);
   if (!existsSync(absolutePath)) return undefined;
@@ -63,7 +73,7 @@ function readWorkingMode(root: string, filePath: string): string | undefined {
   const stat = lstatSync(absolutePath);
   if (stat.isSymbolicLink()) return "120000";
   if (!stat.isFile()) return undefined;
-  return stat.mode & 0o111 ? "100755" : "100644";
+  return regularFileMode(stat);
 }
 
 export interface CollectedChanges {
@@ -89,39 +99,38 @@ export function collectChanges(cwd = process.cwd()): CollectedChanges {
     "--no-ext-diff",
     "--",
   ]);
-  const changes = parseNameStatus(diff);
+  const trackedChanges = parseNameStatus(diff);
 
-  const untrackedOutput = runGit(root, [
+  const untrackedPaths = runGit(root, [
     "ls-files",
     "--others",
     "--exclude-standard",
     "--exclude=.split-commit/**",
     "-z",
-  ]);
-  const untracked = untrackedOutput.split("\0").filter(Boolean);
-  for (const filePath of untracked) {
-    changes.push({ status: "added", newPath: filePath, untracked: true });
-  }
+  ])
+    .split("\0")
+    .filter(Boolean);
 
   // A staged deletion followed by an untracked recreation at the same path is
   // one working-tree modification, not a delete/add pair.
-  for (const deletion of [...changes]) {
-    if (deletion.status !== "deleted" || !deletion.oldPath) continue;
-    const addition = changes.find(
-      (item) => item.status === "added" && item.newPath === deletion.oldPath,
-    );
-    if (!addition) continue;
-    const deletionIndex = changes.indexOf(deletion);
-    const additionIndex = changes.indexOf(addition);
-    changes.splice(Math.max(deletionIndex, additionIndex), 1);
-    changes.splice(Math.min(deletionIndex, additionIndex), 1);
-    changes.push({
-      status: "modified",
-      oldPath: deletion.oldPath,
-      newPath: deletion.oldPath,
-      untracked: true,
-    });
-  }
+  const deletedPaths = new Set(
+    trackedChanges
+      .filter((change) => change.status === "deleted")
+      .map((change) => change.oldPath),
+  );
+  const recreatedPaths = new Set(
+    untrackedPaths.filter((filePath) => deletedPaths.has(filePath)),
+  );
+  const changes: WorkingTreeChange[] = [
+    ...trackedChanges.filter(
+      (change) => change.status !== "deleted" || !recreatedPaths.has(change.oldPath!),
+    ),
+    ...untrackedPaths.map((filePath): WorkingTreeChange =>
+      recreatedPaths.has(filePath)
+        ? { status: "modified", oldPath: filePath, newPath: filePath, untracked: true }
+        : { status: "added", newPath: filePath, untracked: true },
+    ),
+  ];
 
   for (const change of changes) {
     if (change.oldPath) {

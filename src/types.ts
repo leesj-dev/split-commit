@@ -68,7 +68,6 @@ export interface ConfirmedMove {
   newPath: string;
   oldAbsolutePath: string;
   newAbsolutePath: string;
-  sourceChange: WorkingTreeChange | null;
   reason: string;
   details: string[];
 }

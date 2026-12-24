@@ -1,9 +1,6 @@
 import path from "node:path";
-import type {
-  Classification,
-  ConfirmedMove,
-  WorkingTreeChange,
-} from "../types.js";
+import { toPosixPath } from "../paths.js";
+import type { Classification, ConfirmedMove } from "../types.js";
 import {
   extractStaticModuleReferences,
   semanticFingerprint,
@@ -22,10 +19,8 @@ export interface ModuleUpdateAnalysis {
   ambiguous: Classification[];
   mechanicalEdits: ModuleSpecifierEdit[];
   ambiguousEdits: AmbiguousModuleSpecifierEdit[];
-  oldReplacements: Map<number, string>;
-  newReplacements: Map<number, string>;
-  allPairedOldReplacements: Map<number, string>;
-  allPairedNewReplacements: Map<number, string>;
+  /** Syntax or comments differ beyond the paired module specifiers. */
+  hasBehavioralRemainder: boolean;
 }
 
 export interface ModuleSpecifierEdit {
@@ -55,23 +50,24 @@ function moduleSpecifierEdit(
   };
 }
 
+function groupByStructure(
+  references: StaticModuleReference[],
+): Map<string, StaticModuleReference[]> {
+  const groups = new Map<string, StaticModuleReference[]>();
+  for (const reference of references) {
+    const key = `${reference.kind}\u0000${reference.structuralKey}`;
+    groups.set(key, [...(groups.get(key) ?? []), reference]);
+  }
+  return groups;
+}
+
 function pairChangedReferences(
   oldReferences: StaticModuleReference[],
   newReferences: StaticModuleReference[],
 ): PairedReference[] {
-  const oldGroups = new Map<string, StaticModuleReference[]>();
-  const newGroups = new Map<string, StaticModuleReference[]>();
-  for (const reference of oldReferences) {
-    const key = `${reference.kind}\u0000${reference.structuralKey}`;
-    oldGroups.set(key, [...(oldGroups.get(key) ?? []), reference]);
-  }
-  for (const reference of newReferences) {
-    const key = `${reference.kind}\u0000${reference.structuralKey}`;
-    newGroups.set(key, [...(newGroups.get(key) ?? []), reference]);
-  }
-
+  const newGroups = groupByStructure(newReferences);
   const pairs: PairedReference[] = [];
-  for (const [key, oldMatches] of oldGroups) {
+  for (const [key, oldMatches] of groupByStructure(oldReferences)) {
     const newMatches = newGroups.get(key) ?? [];
     if (oldMatches.length !== 1 || newMatches.length !== 1) continue;
     const oldReference = oldMatches[0]!;
@@ -94,54 +90,61 @@ function classificationKind(
 
 export function analyzeModuleUpdates(
   root: string,
-  change: WorkingTreeChange,
+  filePath: string,
+  oldContent: string,
+  newContent: string,
   project: ProjectContext,
   moves: ConfirmedMove[],
 ): ModuleUpdateAnalysis {
-  const filePath = change.newPath ?? change.oldPath!;
-  const oldContent = change.oldContent ?? "";
-  const newContent = change.newContent ?? "";
-  const oldReferences = extractStaticModuleReferences(filePath, oldContent);
-  const newReferences = extractStaticModuleReferences(filePath, newContent);
-  const pairs = pairChangedReferences(oldReferences, newReferences);
+  const pairs = pairChangedReferences(
+    extractStaticModuleReferences(filePath, oldContent),
+    extractStaticModuleReferences(filePath, newContent),
+  );
+  const displayPath = toPosixPath(filePath);
+  const containingFile = path.resolve(root, filePath);
   const mechanical: Classification[] = [];
   const ambiguous: Classification[] = [];
   const mechanicalEdits: ModuleSpecifierEdit[] = [];
   const ambiguousEdits: AmbiguousModuleSpecifierEdit[] = [];
   const oldReplacements = new Map<number, string>();
   const newReplacements = new Map<number, string>();
-  const allPairedOldReplacements = new Map<number, string>();
-  const allPairedNewReplacements = new Map<number, string>();
 
   pairs.forEach(({ oldReference, newReference }, index) => {
     const marker = `<paired-module-${index}>`;
-    allPairedOldReplacements.set(oldReference.specifierStart, marker);
-    allPairedNewReplacements.set(newReference.specifierStart, marker);
+    oldReplacements.set(oldReference.specifierStart, marker);
+    newReplacements.set(newReference.specifierStart, marker);
 
-    const displayPath = filePath.split(path.sep).join("/");
-    if (oldReference.sideEffectOnly || newReference.sideEffectOnly) {
+    const edit = moduleSpecifierEdit(oldReference, newReference);
+    const addAmbiguous = (
+      kind: Classification["kind"],
+      reason: string,
+      details: string[],
+    ): void => {
       const classification: Classification = {
         side: "ambiguous",
-        kind: "unsafe-module-update",
+        kind,
         path: displayPath,
         line: newReference.line,
-        reason: "Side-effect-only import updates are not certified as mechanical",
-        details: [
-          `${JSON.stringify(oldReference.specifier)} → ${JSON.stringify(newReference.specifier)}`,
-          "Module initialization ordering can be observable",
-          "Ambiguous changes are assigned to commit A by default",
-        ],
+        reason,
+        details: [...details, "Ambiguous changes are assigned to commit A by default"],
         confidence: "none",
       };
       ambiguous.push(classification);
-      ambiguousEdits.push({
-        ...moduleSpecifierEdit(oldReference, newReference),
-        classification,
-      });
+      ambiguousEdits.push({ ...edit, classification });
+    };
+
+    if (oldReference.sideEffectOnly || newReference.sideEffectOnly) {
+      addAmbiguous(
+        "unsafe-module-update",
+        "Side-effect-only import updates are not certified as mechanical",
+        [
+          `${JSON.stringify(oldReference.specifier)} → ${JSON.stringify(newReference.specifier)}`,
+          "Module initialization ordering can be observable",
+        ],
+      );
       return;
     }
 
-    const containingFile = path.resolve(root, filePath);
     const resolution = compareResolutions(
       project,
       oldReference.specifier,
@@ -150,41 +153,27 @@ export function analyzeModuleUpdates(
       containingFile,
       moves,
     );
+    const resolutionDetails = [
+      `old ${JSON.stringify(oldReference.specifier)} → ${displayTarget(root, resolution.oldTarget)}`,
+      `new ${JSON.stringify(newReference.specifier)} → ${displayTarget(root, resolution.newTarget)}`,
+    ];
     if (!resolution.equivalent) {
-      const classification: Classification = {
-        side: "ambiguous",
-        kind: "unresolved-module-update",
-        path: displayPath,
-        line: newReference.line,
-        reason: "Old and new module specifiers do not resolve to a proven-identical target",
-        details: [
-          `old ${JSON.stringify(oldReference.specifier)} → ${displayTarget(root, resolution.oldTarget)}`,
-          `new ${JSON.stringify(newReference.specifier)} → ${displayTarget(root, resolution.newTarget)}`,
-          "Ambiguous changes are assigned to commit A by default",
-        ],
-        confidence: "none",
-      };
-      ambiguous.push(classification);
-      ambiguousEdits.push({
-        ...moduleSpecifierEdit(oldReference, newReference),
-        classification,
-      });
+      addAmbiguous(
+        "unresolved-module-update",
+        "Old and new module specifiers do not resolve to a proven-identical target",
+        resolutionDetails,
+      );
       return;
     }
 
-    oldReplacements.set(oldReference.specifierStart, marker);
-    newReplacements.set(newReference.specifierStart, marker);
-    mechanicalEdits.push(moduleSpecifierEdit(oldReference, newReference));
+    mechanicalEdits.push(edit);
     mechanical.push({
       side: "mechanical",
       kind: classificationKind(filePath, newReference),
       path: displayPath,
       line: newReference.line,
       reason: "Both specifiers resolve to the same module identity or a proven file move",
-      details: [
-        `old ${JSON.stringify(oldReference.specifier)} → ${displayTarget(root, resolution.oldTarget)}`,
-        `new ${JSON.stringify(newReference.specifier)} → ${displayTarget(root, resolution.newTarget)}`,
-      ],
+      details: resolutionDetails,
       confidence: "high",
     });
   });
@@ -194,32 +183,8 @@ export function analyzeModuleUpdates(
     ambiguous,
     mechanicalEdits,
     ambiguousEdits,
-    oldReplacements,
-    newReplacements,
-    allPairedOldReplacements,
-    allPairedNewReplacements,
+    hasBehavioralRemainder:
+      semanticFingerprint(filePath, oldContent, oldReplacements) !==
+      semanticFingerprint(filePath, newContent, newReplacements),
   };
-}
-
-export function hasBehavioralRemainder(
-  filePath: string,
-  oldContent: string,
-  newContent: string,
-  analysis: ModuleUpdateAnalysis,
-): boolean {
-  const oldFingerprint = semanticFingerprint(filePath, oldContent, {
-    moduleReplacements: analysis.allPairedOldReplacements,
-  });
-  const newFingerprint = semanticFingerprint(filePath, newContent, {
-    moduleReplacements: analysis.allPairedNewReplacements,
-  });
-  return oldFingerprint !== newFingerprint;
-}
-
-export function hasAnyAstChange(
-  filePath: string,
-  oldContent: string,
-  newContent: string,
-): boolean {
-  return semanticFingerprint(filePath, oldContent) !== semanticFingerprint(filePath, newContent);
 }

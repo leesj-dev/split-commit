@@ -3,17 +3,14 @@ import path from "node:path";
 import ts from "typescript";
 import type { WorkingTreeChange } from "../types.js";
 
-export interface ProjectContext {
-  root: string;
-  configPath: string | null;
-  oldCompilerOptions: ts.CompilerOptions;
-  newCompilerOptions: ts.CompilerOptions;
-  oldHost: ts.ModuleResolutionHost;
-  newHost: ts.ModuleResolutionHost;
+export interface ProjectSnapshot {
+  compilerOptions: ts.CompilerOptions;
+  host: ts.ModuleResolutionHost;
 }
 
-function absolute(root: string, filePath: string): string {
-  return path.resolve(root, filePath);
+export interface ProjectContext {
+  old: ProjectSnapshot;
+  new: ProjectSnapshot;
 }
 
 function makeOldHost(
@@ -25,32 +22,28 @@ function makeOldHost(
 
   for (const change of changes) {
     if (change.oldPath && change.oldContent !== undefined) {
-      oldFiles.set(absolute(root, change.oldPath), change.oldContent);
+      oldFiles.set(path.resolve(root, change.oldPath), change.oldContent);
     }
-    if (change.status === "added" && change.newPath) {
-      hiddenFromOldTree.add(absolute(root, change.newPath));
-    }
-    if (change.status === "renamed" && change.newPath) {
-      hiddenFromOldTree.add(absolute(root, change.newPath));
+    if ((change.status === "added" || change.status === "renamed") && change.newPath) {
+      hiddenFromOldTree.add(path.resolve(root, change.newPath));
     }
   }
 
-  const normalize = (fileName: string): string => path.resolve(fileName);
   return {
     fileExists(fileName) {
-      const resolved = normalize(fileName);
+      const resolved = path.resolve(fileName);
       if (oldFiles.has(resolved)) return true;
       if (hiddenFromOldTree.has(resolved)) return false;
       return ts.sys.fileExists(resolved);
     },
     readFile(fileName) {
-      const resolved = normalize(fileName);
+      const resolved = path.resolve(fileName);
       if (oldFiles.has(resolved)) return oldFiles.get(resolved);
       if (hiddenFromOldTree.has(resolved)) return undefined;
       return ts.sys.readFile(resolved);
     },
     directoryExists(directoryName) {
-      const resolved = normalize(directoryName);
+      const resolved = path.resolve(directoryName);
       if ([...oldFiles.keys()].some((fileName) => fileName.startsWith(`${resolved}${path.sep}`))) {
         return true;
       }
@@ -67,11 +60,11 @@ function makeOldHost(
       );
       const visible = new Set(
         current
-          .map((fileName) => normalize(fileName))
+          .map((fileName) => path.resolve(fileName))
           .filter((fileName) => !hiddenFromOldTree.has(fileName)),
       );
       for (const fileName of oldFiles.keys()) {
-        if (fileName.startsWith(`${normalize(rootDirectory)}${path.sep}`)) {
+        if (fileName.startsWith(`${path.resolve(rootDirectory)}${path.sep}`)) {
           visible.add(fileName);
         }
       }
@@ -117,54 +110,17 @@ function parseCompilerOptions(
   return parsed.options;
 }
 
-function findConfigPath(
-  root: string,
-  changes: WorkingTreeChange[],
-  oldHost: ts.ModuleResolutionHost,
-): string | null {
-  const current = ts.findConfigFile(root, ts.sys.fileExists, "tsconfig.json");
-  if (current) return current;
-  const previous = ts.findConfigFile(root, oldHost.fileExists, "tsconfig.json");
-  if (previous) return previous;
-  const changedConfig = changes.find(
-    (change) =>
-      (change.oldPath ?? change.newPath)?.split(path.sep).join("/") ===
-      "tsconfig.json",
-  );
-  return changedConfig ? path.join(root, "tsconfig.json") : null;
-}
-
-function loadCompilerOptions(
-  root: string,
-  changes: WorkingTreeChange[],
-  oldHost: ts.ModuleResolutionHost & ts.ParseConfigHost,
-): {
-  configPath: string | null;
-  oldCompilerOptions: ts.CompilerOptions;
-  newCompilerOptions: ts.CompilerOptions;
-} {
-  const configPath = findConfigPath(root, changes, oldHost);
-  return {
-    configPath,
-    oldCompilerOptions: parseCompilerOptions(configPath, oldHost),
-    newCompilerOptions: parseCompilerOptions(configPath, ts.sys),
-  };
-}
-
 export function loadProject(
   root: string,
   changes: WorkingTreeChange[],
 ): ProjectContext {
   const oldHost = makeOldHost(root, changes);
-  const { configPath, oldCompilerOptions, newCompilerOptions } =
-    loadCompilerOptions(root, changes, oldHost);
-
+  const configPath =
+    ts.findConfigFile(root, ts.sys.fileExists, "tsconfig.json") ??
+    ts.findConfigFile(root, oldHost.fileExists, "tsconfig.json") ??
+    null;
   return {
-    root,
-    configPath,
-    oldCompilerOptions,
-    newCompilerOptions,
-    oldHost,
-    newHost: ts.sys,
+    old: { compilerOptions: parseCompilerOptions(configPath, oldHost), host: oldHost },
+    new: { compilerOptions: parseCompilerOptions(configPath, ts.sys), host: ts.sys },
   };
 }
