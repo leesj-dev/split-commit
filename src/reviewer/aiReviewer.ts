@@ -194,7 +194,6 @@ function runCodex(
   try {
     const args = [
       "exec",
-      "--ephemeral",
       "--sandbox",
       "read-only",
       "--output-schema",
@@ -235,7 +234,6 @@ function runClaude(
     "json",
     "--json-schema",
     JSON.stringify(request.outputSchema),
-    "--no-session-persistence",
     "--restricted",
     "--tools",
     "Read,Grep,Glob",

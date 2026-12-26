@@ -171,11 +171,12 @@ split-commit apply --review claude
 split-commit report --review codex --model <model> --effort <level>
 ```
 
-Codex runs through `codex exec` with an ephemeral, read-only sandbox and a JSON
-output schema. Claude Code runs in non-interactive restricted mode with a JSON
-schema and no persistent session. The reviewer must return exactly one valid
-A/B decision for every ambiguous entry; a missing, duplicate, or invalid
-decision stops the command instead of silently falling back.
+Codex runs through `codex exec` with a read-only sandbox and a JSON output
+schema. Claude Code runs in non-interactive restricted mode with a JSON schema.
+Both keep their session, so you can review the reasoning later. The reviewer
+must return exactly one valid A/B decision for every ambiguous entry; a missing,
+duplicate, or invalid decision stops the command instead of silently falling
+back.
 
 #### Codex Desktop and Claude Code skills
 
