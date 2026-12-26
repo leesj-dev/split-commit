@@ -40,13 +40,18 @@ function findConfigPath(
 }
 
 /**
- * TypeScript 7 no longer resolves bare specifiers through `baseUrl`. Express it
- * as the equivalent catch-all `paths` entry so those projects keep resolving.
+ * TypeScript 7 dropped `baseUrl`, which bare specifiers and `paths` targets used
+ * to be relative to. Express it as equivalent `paths` so those projects keep
+ * resolving.
  */
 function withBaseUrlPaths(options: CompilerOptions): CompilerOptions {
   const { baseUrl } = options as { baseUrl?: unknown };
-  if (typeof baseUrl !== "string" || options.paths?.["*"]) return options;
-  return { ...options, paths: { ...options.paths, "*": [`${baseUrl}/*`] } };
+  if (typeof baseUrl !== "string") return options;
+  const paths = Object.entries(options.paths ?? {}).map(([pattern, targets]) => [
+    pattern,
+    targets.map((target) => path.resolve(baseUrl, target)),
+  ]);
+  return { ...options, paths: { "*": [`${baseUrl}/*`], ...Object.fromEntries(paths) } };
 }
 
 function loadCompilerOptions(
