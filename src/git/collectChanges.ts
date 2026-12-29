@@ -13,14 +13,17 @@ import { decodeText } from "./sourceText.js";
 /** The mode Git records for a submodule, whose object is a commit. */
 export const GITLINK_MODE = "160000";
 
-function parseNameStatus(output: string): WorkingTreeChange[] {
+function parseRawDiff(output: string): WorkingTreeChange[] {
   const fields = output.split("\0");
   if (fields.at(-1) === "") fields.pop();
 
   const changes: WorkingTreeChange[] = [];
   for (let index = 0; index < fields.length; ) {
-    const statusField = fields[index++];
-    if (!statusField) continue;
+    // --raw -z separates the metadata from literal paths, even for tabs and newlines.
+    const header = fields[index++];
+    const match = /^:(\d{6}) \d{6} \S+ \S+ (\S+)$/.exec(header ?? "");
+    if (!match?.[1] || !match[2]) throw new Error("Malformed Git raw diff record");
+    const [, oldMode, statusField] = match;
     const code = statusField[0];
 
     if (code === "R" || code === "C") {
@@ -30,6 +33,7 @@ function parseNameStatus(output: string): WorkingTreeChange[] {
       const similarity = Number.parseInt(statusField.slice(1), 10);
       changes.push({
         status: "renamed",
+        oldMode,
         oldPath,
         newPath,
         ...(Number.isNaN(similarity) ? {} : { gitSimilarity: similarity }),
@@ -38,13 +42,13 @@ function parseNameStatus(output: string): WorkingTreeChange[] {
     }
 
     const filePath = fields[index++];
-    if (!filePath) throw new Error("Malformed Git name-status record");
+    if (!filePath) throw new Error("Malformed Git raw diff path");
     if (code === "M" || code === "T" || code === "U") {
-      changes.push({ status: "modified", oldPath: filePath, newPath: filePath });
+      changes.push({ status: "modified", oldMode, oldPath: filePath, newPath: filePath });
     } else if (code === "A") {
       changes.push({ status: "added", newPath: filePath });
     } else if (code === "D") {
-      changes.push({ status: "deleted", oldPath: filePath });
+      changes.push({ status: "deleted", oldMode, oldPath: filePath });
     }
   }
   return changes;
@@ -52,11 +56,6 @@ function parseNameStatus(output: string): WorkingTreeChange[] {
 
 function readHeadFile(root: string, filePath: string): string {
   return decodeText(runGitBytes(root, ["cat-file", "blob", `HEAD:${filePath}`]));
-}
-
-function readHeadMode(root: string, filePath: string): string | undefined {
-  const output = runGit(root, ["ls-tree", "HEAD", "--", filePath]).trim();
-  return output ? output.split(/\s+/, 1)[0] : undefined;
 }
 
 export function submoduleCommit(root: string, filePath: string): string {
@@ -113,13 +112,13 @@ export function collectChanges(cwd = process.cwd()): CollectedChanges {
   const diff = runGit(root, [
     "diff",
     "HEAD",
-    "--name-status",
+    "--raw",
     "-z",
     "--find-renames",
     "--no-ext-diff",
     "--",
   ]);
-  const trackedChanges = parseNameStatus(diff);
+  const trackedChanges = parseRawDiff(diff);
 
   const untrackedPaths = runGit(root, [
     "ls-files",
@@ -139,10 +138,10 @@ export function collectChanges(cwd = process.cwd()): CollectedChanges {
 
   // A staged deletion followed by an untracked recreation at the same path is
   // one working-tree modification, not a delete/add pair.
-  const deletedPaths = new Set(
+  const deletedPaths = new Map(
     trackedChanges
       .filter((change) => change.status === "deleted")
-      .map((change) => change.oldPath),
+      .map((change) => [change.oldPath!, change] as const),
   );
   const recreatedPaths = new Set(
     untrackedPaths.filter((filePath) => deletedPaths.has(filePath)),
@@ -153,16 +152,14 @@ export function collectChanges(cwd = process.cwd()): CollectedChanges {
     ),
     ...untrackedPaths.map((filePath): WorkingTreeChange =>
       recreatedPaths.has(filePath)
-        ? { status: "modified", oldPath: filePath, newPath: filePath, untracked: true }
+        ? { ...deletedPaths.get(filePath)!, status: "modified", newPath: filePath, untracked: true }
         : { status: "added", newPath: filePath, untracked: true },
     ),
   ];
 
   for (const change of changes) {
-    if (change.oldPath) {
-      const mode = readHeadMode(root, change.oldPath);
-      if (mode) change.oldMode = mode;
-      if (mode !== GITLINK_MODE) change.oldContent = readHeadFile(root, change.oldPath);
+    if (change.oldPath && change.oldMode !== GITLINK_MODE) {
+      change.oldContent = readHeadFile(root, change.oldPath);
     }
     if (change.newPath) {
       const mode = readWorkingMode(root, change.newPath);

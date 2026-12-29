@@ -12,6 +12,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test, { after } from "node:test";
 import { fileURLToPath } from "node:url";
+import { collectChanges } from "../src/git/collectChanges.js";
 import { analyzeRepository } from "../src/classifier/classify.js";
 import type { AnalysisReport, ClassificationKind } from "../src/types.js";
 
@@ -310,4 +311,26 @@ test("the compiled CLI reports and dry-runs without touching the index", () => {
   assert.match(reportOutput, /Behavioral changes \(A\): 1/);
   assert.match(dryRunOutput, /Git index modified: no/);
   assert.equal(afterIndex, before);
+});
+
+test("raw diff preserves modes and literal paths for renames and recreated files", () => {
+  const oldPath = "a\tfile.txt";
+  const newPath = "new\nname.txt";
+  const root = repository({ [oldPath]: "first", "run.sh": "old" });
+  git(root, "update-index", "--chmod=+x", "run.sh");
+  git(root, "commit", "-m", "executable");
+  git(root, "mv", oldPath, newPath);
+  git(root, "rm", "-f", "run.sh");
+  write(root, "run.sh", "changed");
+  const { changes } = collectChanges(root);
+  assert.equal(changes.length, 2);
+  const rename = changes.find((change) => change.oldPath === oldPath)!;
+  assert.equal(rename.newPath, newPath);
+  assert.equal(rename.gitSimilarity, 100);
+  assert.equal(rename.oldMode, "100644");
+  const recreated = changes.find((change) => change.oldPath === "run.sh")!;
+  assert.equal(recreated.oldMode, "100755");
+  assert.equal(recreated.newMode, "100644");
+  assert.equal(recreated.oldContent, "old");
+  assert.equal(recreated.newContent, "changed");
 });
